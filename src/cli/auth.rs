@@ -4,12 +4,12 @@ use appled::icloud::{Error, Profile, Profiles, Session, SignIn, TwoFactor};
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::{
+use super::icloud::choose;
+use crate::{
     Result,
-    icloud::{choose, prompt},
-    print_json, print_table, printable,
+    output::{print_json, print_table, printable, prompt},
+    platform,
 };
-use crate::platform;
 
 const CODE_ATTEMPTS: usize = 3;
 const REGISTER_PAGE: &str = "https://account.apple.com/account";

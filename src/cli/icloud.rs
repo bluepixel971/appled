@@ -1,11 +1,14 @@
-use std::io::{self, Write};
-
 use appled::icloud::{Error, FindMy, Profile, Profiles, RemoteDevice, Session, Status};
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::{Result, auth, filter::Filter, print_json, print_table, printable};
-use crate::platform;
+use super::auth;
+use crate::{
+    Result,
+    filter::Filter,
+    output::{print_json, print_table, printable, prompt},
+    platform,
+};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -292,16 +295,6 @@ pub fn label(device: &RemoteDevice) -> String {
         Some(model) => format!("{name} ({model})"),
         None => name.to_owned(),
     })
-}
-
-pub fn prompt(question: &str) -> Result<String> {
-    print!("{question}");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer)? == 0 {
-        return Err("cancelled".into());
-    }
-    Ok(answer.trim().to_owned())
 }
 
 #[cfg(test)]

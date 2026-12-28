@@ -11,7 +11,9 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Kind, Result, filter, filter::Filter, find_device, group_by_build, printable, scan};
+use crate::{
+    Result, catalog, catalog::UpdateKind, devices, filter, filter::Filter, output::printable,
+};
 
 /// Carries its version in every request
 const MODERN: &str = "2026-07-28";
@@ -298,7 +300,7 @@ struct ScanDevices {
 fn scan_devices(client: &Client, args: ScanDevices) -> Result<Value> {
     let filter = to_filter(&args.only)?;
     let listen = Duration::from_secs(args.seconds.unwrap_or(4).clamp(1, 15));
-    let (mut found, warnings) = scan::find(client, listen);
+    let (mut found, warnings) = devices::find(client, listen);
     found.retain(|found| found.passes(&filter));
     let devices: Vec<Value> = found
         .iter()
@@ -335,7 +337,7 @@ fn list_models(client: &Client, args: ListModels) -> Result<Value> {
         .iter()
         .filter(|device| {
             filter.allows_identifier(Some(&device.identifier))
-                && super::matches_search(device, &args.search)
+                && catalog::matches_search(device, &args.search)
         })
         .map(|device| json!({ "name": device.name, "identifier": device.identifier }))
         .collect();
@@ -349,7 +351,7 @@ struct IdentifyModel {
 }
 
 fn identify_model(client: &Client, args: IdentifyModel) -> Result<Value> {
-    let device = super::identified(client, args.model_number.trim())?;
+    let device = catalog::identified(client, args.model_number.trim())?;
     Ok(json!({ "name": device.name, "identifier": device.identifier }))
 }
 
@@ -366,14 +368,14 @@ struct DeviceUpdates {
 
 fn device_updates(client: &Client, args: DeviceUpdates) -> Result<Value> {
     let kind = match args.kind.as_deref() {
-        None | Some("ipsw") => Kind::Ipsw,
-        Some("ota") => Kind::Ota,
+        None | Some("ipsw") => UpdateKind::Ipsw,
+        Some("ota") => UpdateKind::Ota,
         Some(other) => return Err(format!("unknown type {other:?}").into()),
     };
-    let device = find_device(client, args.device.trim())?;
-    let (ipsw, ota) = super::fetch_updates(client, &device, kind, args.signed)?;
+    let device = catalog::find_device(client, args.device.trim())?;
+    let (ipsw, ota) = catalog::fetch_updates(client, &device, kind, args.signed)?;
     let firmwares = ipsw.or(ota).unwrap_or_default();
-    let builds = group_by_build(&firmwares);
+    let builds = catalog::group_by_build(&firmwares);
     let updates: Vec<Value> = builds
         .iter()
         .take(args.limit.unwrap_or(10).clamp(1, 200))
@@ -406,7 +408,7 @@ struct RecentReleases {
 fn recent_releases(client: &Client, args: RecentReleases) -> Result<Value> {
     let filter = to_filter(&args.only)?;
     let days = args.days.unwrap_or(5).clamp(1, 100);
-    let days: Vec<Value> = super::fetch_releases(client, days, &filter)?
+    let days: Vec<Value> = catalog::fetch_releases(client, days, &filter)?
         .iter()
         .map(|day| {
             let releases: Vec<String> = day.releases.iter().map(|r| r.label()).collect();

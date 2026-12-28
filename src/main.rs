@@ -1,10 +1,18 @@
+mod catalog;
 mod cli;
+mod devices;
+mod filter;
+mod output;
 mod platform;
+mod software;
+mod tui;
 mod update;
 
-use std::{io, process::ExitCode};
+use std::{error::Error, io, process::ExitCode};
 
 use clap::Parser;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn main() -> ExitCode {
     match cli::Cli::parse().run() {
