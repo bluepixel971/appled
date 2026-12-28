@@ -1,0 +1,269 @@
+use std::{
+    collections::{HashMap, HashSet},
+    io::{self, Write},
+    thread,
+    time::{Duration, Instant},
+};
+
+use appled::{
+    detect::{Connection, Detected, Mode, Scanner},
+    ipsw::{Client, Device},
+};
+use ratatui::crossterm::{cursor, queue, terminal};
+use serde::Serialize;
+
+use super::{Result, format_table, print_json, print_table, printable};
+
+pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How soon to try loading the model names again after a failure
+const CATALOG_RETRY: Duration = Duration::from_secs(30);
+/// Devices found this soon after the start were there all along.
+const SETTLE: Duration = Duration::from_secs(4);
+pub const HEADER: [&str; 6] = [
+    "CONNECTION",
+    "NAME",
+    "MODEL",
+    "OS",
+    "MODE",
+    "SERIAL / ADDRESS",
+];
+/// Models that ipsw.me does not list
+const OTHER_MODELS: [(&str, &str); 2] = [
+    ("AppleTV11,1", "Apple TV 4K (2nd generation)"),
+    ("AppleTV14,1", "Apple TV 4K (3rd generation)"),
+];
+
+pub fn once(client: &Client, listen: Duration, json: bool) -> Result<()> {
+    if !json {
+        eprintln!(
+            "Looking for Apple devices on USB and Wi-Fi ({} s)...",
+            listen.as_secs()
+        );
+    }
+    let mut scanner = Scanner::new();
+    // Starts what takes time in the background.
+    scanner.poll();
+    thread::sleep(listen);
+    let scan = scanner.poll();
+    for warning in &scan.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let found = Names::new(client).resolve(scan.devices);
+    if json {
+        return print_json(&found);
+    }
+    if found.is_empty() {
+        println!("No Apple devices found. Unlock the device, and check the cable or Wi-Fi.");
+        return Ok(());
+    }
+    print_table(HEADER, found.iter().map(Found::row))
+}
+
+/// Keeps a table of the present devices at the bottom of the terminal, and logs
+/// what changes above it. Runs until interrupted.
+pub fn live(client: &Client) -> Result<()> {
+    let mut watcher = Watcher::new(client);
+    let mut screen = Screen::default();
+    loop {
+        let (found, log) = watcher.poll();
+        let mut table = if found.is_empty() {
+            vec!["No Apple devices yet. Plug one in and unlock it.".to_owned()]
+        } else {
+            format_table(HEADER, found.iter().map(Found::row))
+        };
+        table.push(String::new());
+        table.push("Watching USB and Wi-Fi. Press Ctrl+C to quit.".to_owned());
+        screen.update(&log, table)?;
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Follows which devices come and go.
+pub struct Watcher<'a> {
+    start: Instant,
+    scanner: Scanner,
+    names: Names<'a>,
+    warned: HashSet<String>,
+    present: HashMap<(Connection, String), String>,
+}
+
+impl<'a> Watcher<'a> {
+    pub fn new(client: &'a Client) -> Self {
+        Self {
+            start: Instant::now(),
+            scanner: Scanner::new(),
+            names: Names::new(client),
+            warned: HashSet::new(),
+            present: HashMap::new(),
+        }
+    }
+
+    /// The present devices, and what to log about changes since the last call.
+    pub fn poll(&mut self) -> (Vec<Found>, Vec<String>) {
+        let scan = self.scanner.poll();
+        let found = self.names.resolve(scan.devices);
+        let mut log = Vec::new();
+        for warning in scan.warnings {
+            if self.warned.insert(warning.clone()) {
+                log.push(format!("warning: {warning}"));
+            }
+        }
+        let now: HashMap<_, _> = found.iter().map(|f| (f.device.key(), f.label())).collect();
+        if self.start.elapsed() > SETTLE {
+            for (key, label) in &now {
+                if !self.present.contains_key(key) {
+                    log.push(format!("+ connected     {label}"));
+                }
+            }
+        }
+        for (key, label) in &self.present {
+            if !now.contains_key(key) {
+                log.push(format!("- disconnected  {label}"));
+            }
+        }
+        self.present = now;
+        (found, log)
+    }
+}
+
+/// The part of the terminal that is redrawn in place
+#[derive(Default)]
+struct Screen {
+    shown: Vec<String>,
+}
+
+impl Screen {
+    fn update(&mut self, log: &[String], mut table: Vec<String>) -> io::Result<()> {
+        // A wrapped line would take up more rows than are erased later.
+        let width = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+        for line in &mut table {
+            *line = line.chars().take(width.saturating_sub(1)).collect();
+        }
+        if log.is_empty() && table == self.shown {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        if !self.shown.is_empty() {
+            let rows = u16::try_from(self.shown.len()).unwrap_or(u16::MAX);
+            queue!(
+                out,
+                cursor::MoveToPreviousLine(rows),
+                terminal::Clear(terminal::ClearType::FromCursorDown)
+            )?;
+        }
+        for line in log.iter().chain(&table) {
+            writeln!(out, "{line}")?;
+        }
+        out.flush()?;
+        self.shown = table;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub struct Found {
+    #[serde(flatten)]
+    pub device: Detected,
+    model: Option<String>,
+}
+
+impl Found {
+    pub fn row(&self) -> [String; 6] {
+        let device = &self.device;
+        let or_dash = |value: Option<&String>| value.map_or("-", String::as_str).to_owned();
+        let os = match (&device.os_version, &device.build) {
+            (Some(version), Some(build)) => Some(format!("{version} ({build})")),
+            (version, _) => version.clone(),
+        };
+        let mode = match device.mode {
+            Mode::Normal => "normal",
+            Mode::Recovery => "recovery",
+            Mode::Dfu => "DFU",
+        };
+        [
+            self.connection().to_owned(),
+            or_dash(device.name.as_ref()),
+            or_dash(self.model.as_ref().or(device.identifier.as_ref())),
+            or_dash(os.as_ref()),
+            mode.to_owned(),
+            or_dash(device.serial.as_ref().or(device.addresses.first())),
+        ]
+    }
+
+    fn label(&self) -> String {
+        let name = self.device.name.as_deref();
+        let model = self.model.as_deref().or(self.device.identifier.as_deref());
+        let what = match (name, model) {
+            (Some(name), Some(model)) => format!("{name} ({model})"),
+            (Some(one), None) | (None, Some(one)) => one.to_owned(),
+            (None, None) => "Apple device".to_owned(),
+        };
+        printable(&format!("{what} on {}", self.connection()))
+    }
+
+    fn connection(&self) -> &'static str {
+        match self.device.connection {
+            Connection::Usb => "USB",
+            Connection::Wifi => "Wi-Fi",
+        }
+    }
+}
+
+/// Finds model names, loading the catalog when first needed. Without a
+/// connection to ipsw.me devices are still listed, by identifier.
+struct Names<'a> {
+    client: &'a Client,
+    catalog: Vec<Device>,
+    tried: Option<Instant>,
+}
+
+impl<'a> Names<'a> {
+    fn new(client: &'a Client) -> Self {
+        Self {
+            client,
+            catalog: Vec::new(),
+            tried: None,
+        }
+    }
+
+    fn resolve(&mut self, devices: Vec<Detected>) -> Vec<Found> {
+        let needed = devices
+            .iter()
+            .any(|d| d.identifier.is_some() || d.chip.is_some());
+        let may_try = self
+            .tried
+            .is_none_or(|tried| tried.elapsed() > CATALOG_RETRY);
+        if needed && self.catalog.is_empty() && may_try {
+            self.catalog = self.client.devices().unwrap_or_default();
+            self.tried = Some(Instant::now());
+        }
+        devices
+            .into_iter()
+            .map(|device| self.name(device))
+            .collect()
+    }
+
+    fn name(&self, mut device: Detected) -> Found {
+        let known = self
+            .catalog
+            .iter()
+            .find(|known| match (&device.identifier, device.chip) {
+                (Some(identifier), _) => known.identifier == *identifier,
+                (None, Some(chip)) => known
+                    .boards
+                    .iter()
+                    .any(|board| board.cpid == chip.cpid && board.bdid == chip.bdid),
+                (None, None) => false,
+            });
+        if let Some(known) = known {
+            device.identifier = Some(known.identifier.clone());
+        }
+        let model = known.map(|known| known.name.clone()).or_else(|| {
+            let (_, name) = OTHER_MODELS
+                .iter()
+                .find(|(identifier, _)| Some(*identifier) == device.identifier.as_deref())?;
+            Some((*name).to_owned())
+        });
+        Found { device, model }
+    }
+}
