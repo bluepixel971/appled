@@ -1,8 +1,11 @@
 name: Build
 
+# The website has its own workflow. Tags always run, whatever they change.
 on:
   push:
+    paths-ignore: ["web/**", ".github/workflows/pages.yml"]
   pull_request:
+    paths-ignore: ["web/**", ".github/workflows/pages.yml"]
 
 permissions:
   contents: read
