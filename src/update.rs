@@ -171,12 +171,13 @@ pub fn auto_in_background() {
     if is_due(&Settings::load()) {
         // An update can wait for the next time.
         let _ = env::current_exe().and_then(|program| {
-            Command::new(program)
+            let mut command = Command::new(program);
+            command
                 .arg(AUTO_COMMAND)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            platform::detach(&mut command).spawn()
         });
     }
 }

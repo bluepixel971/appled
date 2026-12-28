@@ -65,6 +65,22 @@ pub fn system_program(name: &str) -> PathBuf {
     Path::new(&root).join("System32").join(name)
 }
 
+/// Lets a program outlive this one: Ctrl+C and closing the terminal do not reach it.
+pub fn detach(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+    }
+}
+
 /// Opens a web page in the default browser.
 pub fn open_url(url: &str) -> io::Result<()> {
     let (program, arguments) = imp::URL_OPENER;
