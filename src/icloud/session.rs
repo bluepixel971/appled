@@ -65,6 +65,7 @@ pub struct TwoFactor {
     phones: Vec<Phone>,
     /// Set after a text message was requested
     texted: Option<Phone>,
+    pushed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,7 +402,7 @@ impl Session {
         headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Reply> {
-        let mut request = Request::builder().method(method).uri(url);
+        let mut request = Request::builder().method(&method).uri(url);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -414,6 +415,8 @@ impl Session {
                     .map_err(invalid)?;
                 self.agent.run(request)?
             }
+            // Without a length, servers refuse a PUT.
+            None if method == Method::PUT => self.agent.run(request.body("").map_err(invalid)?)?,
             None => self.agent.run(request.body(()).map_err(invalid)?)?,
         };
         Ok(Reply {
@@ -432,24 +435,32 @@ impl TwoFactor {
                 "this account requires a security key, which is not supported".into(),
             ));
         }
-        let verification = &options["phoneNumberVerification"];
-        let mut phones: Vec<Phone> = Vec::new();
-        for source in [&options, verification] {
-            let single = std::slice::from_ref(&source["trustedPhoneNumber"]);
-            let list = source["trustedPhoneNumbers"].as_array();
-            for phone in list.map_or(single, Vec::as_slice) {
-                if let Ok(phone) = Phone::deserialize(phone)
-                    && !phones.iter().any(|known| known.id == phone.id)
-                {
-                    phones.push(phone);
-                }
-            }
-        }
-        Ok(Self {
+        let mut two_factor = Self {
             session,
-            phones,
+            phones: phones(&options),
             texted: None,
-        })
+            pushed: false,
+        };
+        // Codes can still come by text message.
+        two_factor.pushed = two_factor.push().is_ok();
+        Ok(two_factor)
+    }
+
+    /// Asks Apple to show a code on the trusted devices. Since 2026 none appears
+    /// without this.
+    pub fn push(&mut self) -> Result<()> {
+        let url = format!("{AUTH}/verify/trusteddevice/securitycode");
+        let reply = self.session.auth(Method::PUT, &url, None)?;
+        if !(200..300).contains(&reply.status) {
+            return Err(reply.into_error());
+        }
+        self.texted = None;
+        Ok(())
+    }
+
+    /// Whether Apple agreed to show a code on the trusted devices
+    pub fn pushed(&self) -> bool {
+        self.pushed
     }
 
     /// Numbers that can receive a code by text message
@@ -521,6 +532,29 @@ impl TwoFactor {
     }
 }
 
+/// Apple moves this list around; the last place is from 2026.
+fn phones(options: &Value) -> Vec<Phone> {
+    let mut phones: Vec<Phone> = Vec::new();
+    for root in [options, &options["direct"]["twoSV"]] {
+        for source in [
+            root,
+            &root["phoneNumberVerification"],
+            &root["bridgeInitiateData"]["phoneNumberVerification"],
+        ] {
+            let single = std::slice::from_ref(&source["trustedPhoneNumber"]);
+            let list = source["trustedPhoneNumbers"].as_array();
+            for phone in list.map_or(single, Vec::as_slice) {
+                if let Ok(phone) = Phone::deserialize(phone)
+                    && !phones.iter().any(|known| known.id == phone.id)
+                {
+                    phones.push(phone);
+                }
+            }
+        }
+    }
+    phones
+}
+
 fn sign_in_error(reply: Reply) -> Error {
     match (reply.status, reply.into_error()) {
         (_, err @ Error::Account(_)) => err,
@@ -545,4 +579,50 @@ fn new_client_id() -> Result<String> {
         &hex[16..20],
         &hex[20..]
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Read, net::TcpListener, thread};
+
+    use super::*;
+
+    #[test]
+    fn finds_the_phones_wherever_apple_puts_them() {
+        let list = json!({"trustedPhoneNumbers": [{"id": 2, "numberWithDialCode": "+1 *** 12"}]});
+        for options in [
+            list.clone(),
+            json!({"phoneNumberVerification": list}),
+            json!({"bridgeInitiateData": {"phoneNumberVerification": list}}),
+            json!({"direct": {"twoSV": {"bridgeInitiateData": {"phoneNumberVerification": list}}}}),
+        ] {
+            assert_eq!(phones(&options).len(), 1, "{options}");
+        }
+        assert!(phones(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_put_without_a_body_has_a_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        let session = Session::with_state(Path::new("unused"), State::default()).unwrap();
+        let reply = session.send(Method::PUT, &url, &[], None).unwrap();
+        assert_eq!(reply.status, 202);
+        let request = server.join().unwrap();
+        assert!(request.starts_with("put / "), "{request}");
+        assert!(request.contains("content-length: 0"), "{request}");
+    }
 }

@@ -1,17 +1,24 @@
 //! Self-update from the GitHub releases of the repository that built this binary.
 
-use std::{error::Error, io::Write, time::Duration};
+use std::{
+    env,
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ureq::Agent;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use crate::{Result, platform, settings::Settings};
 
 const API: &str = "https://api.github.com";
-/// `owner/name`. GitHub Actions sets this, so only its builds can update themselves.
-const REPOSITORY: Option<&str> = option_env!("GITHUB_REPOSITORY");
+/// How often to look for a new version without being asked
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The hidden command that updates in the background
+pub const AUTO_COMMAND: &str = "auto-update";
 const TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_BINARY: u64 = 256 * 1024 * 1024;
 
@@ -49,9 +56,7 @@ pub struct Updater {
 impl Updater {
     /// Looks up the latest release.
     pub fn new() -> Result<Self> {
-        let repository = REPOSITORY.filter(|r| !r.is_empty()).ok_or(
-            "this build has no update source; only builds from GitHub releases can update themselves",
-        )?;
+        let repository = repository();
         let config = Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .user_agent(concat!("appled/", env!("CARGO_PKG_VERSION")))
@@ -84,6 +89,14 @@ impl Updater {
         self.latest > current()
     }
 
+    /// A release can come out before the file for every platform is ready.
+    pub fn has_file(&self) -> bool {
+        self.release
+            .assets
+            .iter()
+            .any(|asset| Some(asset.name.as_str()) == ASSET)
+    }
+
     /// Downloads the release, verifies it and replaces the running executable.
     pub fn install(&self) -> Result<()> {
         let name = ASSET.ok_or("there are no prebuilt binaries for this platform")?;
@@ -114,8 +127,81 @@ impl Updater {
                 "could not replace the program file: {err}; check that you may write to its folder"
             )
         })?;
+        if let Some(helper) = platform::windows_helper() {
+            // Both have to be the same version. Without it, only finding devices fails,
+            // which then says so.
+            let _ = Command::new(helper)
+                .arg("update")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         Ok(())
     }
+}
+
+/// `owner/name`, from Cargo.toml. A fork built by GitHub Actions updates from itself.
+fn repository() -> &'static str {
+    option_env!("GITHUB_REPOSITORY")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/"))
+}
+
+/// Installs a newer version if there is one and automatic updates are due and on.
+/// Returns the version that will run next time.
+pub fn auto() -> Result<Option<Version>> {
+    if !take_turn() {
+        return Ok(None);
+    }
+    install_newer()
+}
+
+fn install_newer() -> Result<Option<Version>> {
+    let updater = Updater::new()?;
+    if !updater.is_newer() || !updater.has_file() {
+        return Ok(None);
+    }
+    updater.install()?;
+    Ok(Some(updater.latest))
+}
+
+/// Starts [`auto`] in a process of its own, so that a command need not wait for it.
+pub fn auto_in_background() {
+    if is_due(&Settings::load()) {
+        // An update can wait for the next time.
+        let _ = env::current_exe().and_then(|program| {
+            Command::new(program)
+                .arg(AUTO_COMMAND)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+    }
+}
+
+/// Whether to look now. Notes the time, so that others do not look as well.
+fn take_turn() -> bool {
+    let mut settings = Settings::load();
+    if !is_due(&settings) {
+        return false;
+    }
+    settings.last_update_check = now();
+    settings.save().is_ok()
+}
+
+fn is_due(settings: &Settings) -> bool {
+    // Development builds are not to be replaced.
+    !cfg!(debug_assertions)
+        && settings.auto_update
+        && now().saturating_sub(settings.last_update_check) >= CHECK_INTERVAL.as_secs()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 pub fn current() -> Version {

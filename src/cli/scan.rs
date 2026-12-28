@@ -11,7 +11,7 @@ use ratatui::crossterm::{cursor, queue, terminal};
 
 use crate::{
     Result,
-    devices::{Found, HEADER, POLL_INTERVAL, Watcher, find},
+    devices::{Event, Found, HEADER, POLL_INTERVAL, Watcher, find},
     filter::Filter,
     output::{format_table, print_json, print_table},
 };
@@ -81,7 +81,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn update(&mut self, log: &[String], mut table: Vec<String>) -> io::Result<()> {
+    fn update(&mut self, log: &[Event], mut table: Vec<String>) -> io::Result<()> {
         // A wrapped line would take up more rows than are erased later.
         let width = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
         for line in &mut table {
@@ -99,7 +99,10 @@ impl Screen {
                 terminal::Clear(terminal::ClearType::FromCursorDown)
             )?;
         }
-        for line in log.iter().chain(&table) {
+        for event in log {
+            writeln!(out, "{event}")?;
+        }
+        for line in &table {
             writeln!(out, "{line}")?;
         }
         out.flush()?;

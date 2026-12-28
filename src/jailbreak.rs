@@ -1,130 +1,168 @@
-//! Which jailbreak supports which chip and version. The ranges are those the projects
-//! publish, as of 28 December 2026; `web/lib/jailbreak.ts` has the same.
+//! Every known jailbreak with the devices and versions it works on, from AppleDB.
+//! `scripts/update-jailbreaks.py` renews the data.
 
-#[derive(Debug, PartialEq, Eq)]
+use std::{fmt, sync::LazyLock};
+
+use serde::Deserialize;
+
+static DATA: LazyLock<Data> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/jailbreaks.json")).expect("a test reads this file")
+});
+
+#[derive(Deserialize)]
+struct Data {
+    checked: String,
+    tools: Vec<Tool>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct Tool {
-    pub name: &'static str,
-    pub site: &'static str,
-    pub about: &'static str,
+    pub name: String,
+    pub site: String,
+    /// E.g. `semi-untethered`
+    pub kind: String,
+    support: Vec<Support>,
 }
 
-pub static DOPAMINE: Tool = Tool {
-    name: "Dopamine",
-    site: "https://ellekit.space/dopamine/",
-    about: "app, needs no computer after setup",
-};
-pub static PALERA1N: Tool = Tool {
-    name: "palera1n",
-    site: "https://palera.in/",
-    about: "run from a Mac or Linux computer",
-};
-pub static CHECKRA1N: Tool = Tool {
-    name: "checkra1n",
-    site: "https://checkra.in/",
-    about: "run from a Mac or Linux computer",
-};
-
-/// Chips that the tools treat alike
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Chips {
-    A7,
-    A8ToA11,
-    /// Apple TV HD and the first Apple TV 4K
-    OldAppleTv,
-    A12ToA13,
-    A14ToA17,
-    Newer,
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Support {
+    devices: Vec<String>,
+    versions: Vec<Range>,
 }
 
-pub struct Support {
-    pub chips: Chips,
-    pub from: &'static str,
-    /// The last version that works, if there is one
-    pub to: Option<&'static str>,
-    pub tool: &'static Tool,
-}
+/// First and last version. Without a last one, later versions work as well.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Range(String, Option<String>);
 
-const fn support(
-    chips: Chips,
-    from: &'static str,
-    to: Option<&'static str>,
-    tool: &'static Tool,
-) -> Support {
-    Support {
-        chips,
-        from,
-        to,
-        tool,
+impl Range {
+    fn contains(&self, version: &str) -> bool {
+        let version = parts(version);
+        parts(&self.0) <= version && self.1.as_ref().is_none_or(|last| version <= parts(last))
+    }
+
+    /// Without a last version, this is above every version.
+    fn end(&self) -> [u32; 4] {
+        self.1.as_deref().map_or([u32::MAX; 4], parts)
     }
 }
 
-/// Newest chips first
-pub static SUPPORT: [Support; 8] = [
-    support(Chips::A14ToA17, "15.0", Some("17.3.1"), &DOPAMINE),
-    support(Chips::A12ToA13, "26.0", Some("26.0.1"), &DOPAMINE),
-    support(Chips::A12ToA13, "15.0", Some("18.7.1"), &DOPAMINE),
-    support(Chips::A8ToA11, "15.0", Some("18.7.1"), &DOPAMINE),
-    support(Chips::A8ToA11, "15.0", None, &PALERA1N),
-    support(Chips::A8ToA11, "12.0", Some("14.8.1"), &CHECKRA1N),
-    support(Chips::A7, "12.0", Some("14.8.1"), &CHECKRA1N),
-    support(Chips::OldAppleTv, "15.0", None, &PALERA1N),
-];
+impl fmt::Display for Range {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.1 {
+            Some(last) if *last == self.0 => f.write_str(last),
+            Some(last) => write!(f, "{} to {last}", self.0),
+            None => write!(f, "{} and later", self.0),
+        }
+    }
+}
 
-impl Chips {
-    /// None for devices that jailbreaks are not about, such as a HomePod.
-    pub fn of(identifier: &str) -> Option<Self> {
-        let digits = identifier.find(|c: char| c.is_ascii_digit())?;
-        let (name, number) = identifier.split_at(digits);
-        let generation: u32 = number.split(',').next()?.parse().ok()?;
-        Some(match (name, generation) {
-            ("iPhone", 6) | ("iPad", 4) => Self::A7,
-            ("iPhone", 7..=10) | ("iPad", 5..=7) | ("iPod", 7..=9) => Self::A8ToA11,
-            ("iPhone", 11..=12) | ("iPad", 8 | 11 | 12) => Self::A12ToA13,
-            ("iPhone", 13..=16) | ("iPad", 13..=14) => Self::A14ToA17,
-            ("iPhone", 17..) | ("iPad", 15..) => Self::Newer,
-            ("AppleTV", 5..=6) => Self::OldAppleTv,
-            ("AppleTV", 7..) => Self::Newer,
-            _ => return None,
+/// Whether a device can be jailbroken
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    Unavailable,
+    /// Only on some versions, and the version is not known
+    DependsOnVersion,
+}
+
+impl fmt::Display for Availability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Available => "available",
+            Self::Unavailable => "unavailable",
+            Self::DependsOnVersion => "some versions",
         })
     }
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::A7 => "A7",
-            Self::A8ToA11 => "A8 to A11",
-            Self::OldAppleTv => "A8, A10X",
-            Self::A12ToA13 => "A12, A13",
-            Self::A14ToA17 => "A14 to A17, M1, M2",
-            Self::Newer => "A18, M3 and newer",
-        }
+/// All jailbreaks, those for the newest versions first
+pub fn tools() -> &'static [Tool] {
+    &DATA.tools
+}
+
+/// The day the data is from
+pub fn checked() -> &'static str {
+    &DATA.checked
+}
+
+/// None for devices that jailbreaks are not about, such as a Mac.
+pub fn availability(identifier: &str, version: Option<&str>) -> Option<Availability> {
+    const KINDS: [&str; 7] = [
+        "iPhone",
+        "iPad",
+        "iPod",
+        "AppleTV",
+        "Watch",
+        "AudioAccessory",
+        "RealityDevice",
+    ];
+    if !KINDS.iter().any(|kind| identifier.starts_with(kind)) {
+        return None;
     }
+    Some(match version {
+        _ if tools().iter().all(|tool| !tool.knows(identifier)) => Availability::Unavailable,
+        None => Availability::DependsOnVersion,
+        Some(version) if tools_for(identifier, version).next().is_some() => Availability::Available,
+        Some(_) => Availability::Unavailable,
+    })
+}
 
-    pub fn devices(self) -> &'static str {
-        match self {
-            Self::A7 => "iPhone 5s, iPad Air, mini 2 and 3",
-            Self::A8ToA11 => "iPhone 6 to X, iPad 5 to 7",
-            Self::OldAppleTv => "Apple TV HD and first Apple TV 4K",
-            Self::A12ToA13 => "iPhone XR to 11, SE 2, iPad 8 and 9",
-            Self::A14ToA17 => "iPhone 12 to 15, SE 3, iPad 10",
-            Self::Newer => "iPhone 16 and later",
-        }
-    }
+pub fn tools_for<'a>(
+    identifier: &'a str,
+    version: &'a str,
+) -> impl Iterator<Item = &'static Tool> + 'a {
+    tools().iter().filter(move |tool| {
+        tool.ranges(|device| device == identifier)
+            .any(|range| range.contains(version))
+    })
+}
 
-    pub fn tools(self, version: &str) -> Vec<&'static Tool> {
-        let version = parts(version);
-        SUPPORT
+/// The versions of a device that have a jailbreak, from the first to the last.
+/// Some in between may have none.
+pub fn versions(identifier: &str) -> Option<Range> {
+    span(
+        tools()
             .iter()
-            .filter(|support| {
-                support.chips == self
-                    && parts(support.from) <= version
-                    && support.to.is_none_or(|to| version <= parts(to))
-            })
-            .map(|support| support.tool)
-            .collect()
+            .flat_map(|tool| tool.ranges(|device| device == identifier)),
+    )
+}
+
+impl Tool {
+    fn knows(&self, identifier: &str) -> bool {
+        self.ranges(|device| device == identifier).next().is_some()
+    }
+
+    fn ranges(&self, wanted: impl Fn(&str) -> bool) -> impl Iterator<Item = &Range> {
+        self.support
+            .iter()
+            .filter(move |support| support.devices.iter().any(|device| wanted(device)))
+            .flat_map(|support| &support.versions)
+    }
+
+    /// The number of wanted devices this works on, and on which versions
+    pub fn covers(&self, wanted: impl Fn(&str) -> bool) -> Option<(usize, Range)> {
+        let devices = self.support.iter().flat_map(|support| &support.devices);
+        let count = devices.filter(|device| wanted(device)).count();
+        span(self.ranges(&wanted)).map(|range| (count, range))
     }
 }
 
-fn parts(version: &str) -> [u32; 3] {
+fn span<'a>(ranges: impl Iterator<Item = &'a Range>) -> Option<Range> {
+    ranges.fold(None, |span: Option<Range>, range| {
+        let Some(mut span) = span else {
+            return Some(range.clone());
+        };
+        if parts(&range.0) < parts(&span.0) {
+            span.0.clone_from(&range.0);
+        }
+        if range.end() > span.end() {
+            span.1.clone_from(&range.1);
+        }
+        Some(span)
+    })
+}
+
+fn parts(version: &str) -> [u32; 4] {
     let mut numbers = version.split('.').map(|part| part.parse().unwrap_or(0));
     std::array::from_fn(|_| numbers.next().unwrap_or(0))
 }
@@ -135,7 +173,7 @@ mod tests {
 
     #[test]
     fn finds_the_tools_for_a_device() {
-        for (identifier, version, tools) in [
+        for (identifier, version, expected) in [
             ("iPhone17,3", "27.2.1", vec![]),
             ("iPhone12,1", "18.7.1", vec!["Dopamine"]),
             ("iPhone12,1", "18.7.2", vec![]),
@@ -143,22 +181,54 @@ mod tests {
             ("iPhone12,1", "26.1", vec![]),
             ("iPhone14,2", "17.3.1", vec!["Dopamine"]),
             ("iPhone14,2", "17.4", vec![]),
-            ("iPhone10,3", "16.7.12", vec!["Dopamine", "palera1n"]),
-            ("iPhone10,3", "14.8.1", vec!["checkra1n"]),
+            ("iPhone10,3", "16.7.12", vec!["palera1n", "Dopamine"]),
             ("iPad7,11", "18.7.13", vec!["palera1n"]),
-            ("iPhone6,1", "12.5.7", vec!["checkra1n"]),
             ("AppleTV6,2", "18.2", vec!["palera1n"]),
             ("AppleTV14,1", "26.5", vec![]),
+            ("AudioAccessory1,1", "14.4", vec!["checkra1n"]),
+            ("Watch3,1", "4.1", vec!["jelbrekTime"]),
         ] {
-            let found: Vec<_> = Chips::of(identifier)
-                .unwrap()
-                .tools(version)
-                .iter()
-                .map(|tool| tool.name)
+            let found: Vec<_> = tools_for(identifier, version)
+                .map(|tool| tool.name.as_str())
                 .collect();
-            assert_eq!(found, tools, "{identifier} {version}");
+            assert_eq!(found, expected, "{identifier} {version}");
         }
-        assert_eq!(Chips::of("AudioAccessory5,1"), None);
-        assert_eq!(Chips::of("Mac16,1"), None);
+        assert!(tools_for("iPhone6,1", "12.5.7").any(|tool| tool.name == "checkra1n"));
+        assert!(tools_for("iPhone1,1", "1.1.4").any(|tool| tool.name == "ZiPhone"));
+    }
+
+    #[test]
+    fn tells_whether_a_device_can_be_jailbroken() {
+        use Availability::*;
+        for (identifier, version, expected) in [
+            ("iPhone12,1", None, Some(DependsOnVersion)),
+            ("iPhone12,1", Some("18.7.1"), Some(Available)),
+            ("iPhone12,1", Some("27.2.1"), Some(Unavailable)),
+            // No tool exists, so the version does not matter.
+            ("iPhone17,3", None, Some(Unavailable)),
+            ("AudioAccessory5,1", None, Some(Unavailable)),
+            ("Mac16,1", Some("27.1"), None),
+        ] {
+            assert_eq!(availability(identifier, version), expected, "{identifier}");
+        }
+    }
+
+    #[test]
+    fn sums_up_versions() {
+        let versions = |identifier| super::versions(identifier).map(|range| range.to_string());
+        assert_eq!(versions("iPhone12,1").unwrap(), "13.0 to 26.0.1");
+        assert!(versions("iPhone10,3").unwrap().ends_with(" and later"));
+        assert_eq!(versions("iPhone17,3"), None);
+    }
+
+    #[test]
+    fn the_data_is_sound() {
+        assert!(tools().len() > 100 && checked().len() == 10);
+        for tool in tools() {
+            assert!(tool.site.starts_with("http"), "{}", tool.name);
+            for range in tool.support.iter().flat_map(|support| &support.versions) {
+                assert!(parts(&range.0) <= range.end(), "{}", tool.name);
+            }
+        }
     }
 }

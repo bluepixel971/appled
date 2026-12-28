@@ -7,8 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use super::windows::system_program;
-use crate::Result;
+use crate::{Result, platform::system_program};
 
 pub const DRIVER_FILE: &str = "AppleMobileDeviceSupport64.msi";
 

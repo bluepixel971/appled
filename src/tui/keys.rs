@@ -1,17 +1,22 @@
 //! What each key does.
 
+use appled::icloud::RemoteDevice;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{
-    app::{App, FILTERS, Next, Outside, TABS, Tab},
+    app::{App, Confirm, FILTERS, Next, Outside, TABS, Tab},
     list::List,
 };
-use crate::{platform, software::Product};
+use crate::{cli::auth, platform, settings::Settings, software::Product};
 
 impl App {
     pub(super) fn key(&mut self, key: KeyEvent) -> Next {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Next::Quit;
+        }
+        if self.sign_in.is_some() {
+            self.sign_in_key(key);
+            return Next::Stay;
         }
         if self.searching {
             match key.code {
@@ -31,11 +36,14 @@ impl App {
             self.filter_models();
             return Next::Stay;
         }
-        if let Some((profile, device)) = self.confirm_sound.take() {
-            if key.code == KeyCode::Char('y') {
-                self.play_sound(profile, device);
-            } else {
-                self.log("sound cancelled".into());
+        if let Some(confirm) = self.confirm.take() {
+            if key.code != KeyCode::Char('y') {
+                self.log("cancelled".into());
+                return Next::Stay;
+            }
+            match confirm {
+                Confirm::Sound(profile, device) => self.play_sound(profile, *device),
+                Confirm::SignOut(profile) => self.sign_out(profile),
             }
             return Next::Stay;
         }
@@ -59,21 +67,63 @@ impl App {
                 self.searching = true;
             }
             KeyCode::Char('r') => self.reload(),
-            KeyCode::Right | KeyCode::Char('f') => self.change_filter(1),
-            KeyCode::Left | KeyCode::Char('F') => self.change_filter(FILTERS.len() - 1),
-            KeyCode::Char('a') if self.tab == Tab::Icloud => return Next::Leave(Outside::Login),
-            KeyCode::Char('s') if self.tab == Tab::Icloud => {
-                self.confirm_sound = self
-                    .icloud
-                    .state
-                    .selected()
-                    .and_then(|index| self.shown_icloud().nth(index))
-                    .cloned();
+            KeyCode::Right | KeyCode::Char('f') => self.set_filter(self.filter + 1),
+            KeyCode::Left | KeyCode::Char('F') => self.set_filter(self.filter + FILTERS.len() - 1),
+            KeyCode::Char('a') if self.tab == Tab::Icloud => self.open_sign_in(""),
+            KeyCode::Char('c') if self.tab == Tab::Icloud => {
+                self.open_page(auth::REGISTER_PAGE);
+                self.open_sign_in("create the account in your browser, then sign in here");
             }
+            KeyCode::Char('s') if self.tab == Tab::Icloud => {
+                self.confirm = self
+                    .selected_icloud()
+                    .map(|(profile, device)| Confirm::Sound(profile, Box::new(device)));
+            }
+            KeyCode::Char('x') if self.tab == Tab::Icloud => {
+                self.confirm = self
+                    .selected_icloud()
+                    .map(|(profile, _)| Confirm::SignOut(profile));
+            }
+            KeyCode::Char('x') if self.tab == Tab::Software => {
+                let selected = self.software.state.selected();
+                if let Some(program) = selected.and_then(|index| self.installed.get(index)) {
+                    return Next::Leave(Outside::Remove(program.product));
+                }
+                self.log("only installed software can be removed".into());
+            }
+            KeyCode::Char('n') => self.toggle_notifications(),
             KeyCode::Enter => return self.enter(),
             _ => {}
         }
         Next::Stay
+    }
+
+    fn open_page(&mut self, page: &str) {
+        self.log(match platform::open_url(page) {
+            Ok(()) => format!("opening {page}"),
+            Err(_) => format!("open this in your browser: {page}"),
+        });
+    }
+
+    fn selected_icloud(&self) -> Option<(u32, RemoteDevice)> {
+        let selected = self.icloud.state.selected()?;
+        self.shown_icloud().nth(selected).cloned()
+    }
+
+    fn toggle_notifications(&mut self) {
+        // Another appled may have changed something in the meantime.
+        let mut settings = Settings::load();
+        settings.notifications = !self.settings.notifications;
+        if let Err(err) = settings.save() {
+            self.log(format!("error: {err}"));
+        }
+        self.settings = settings;
+        let state = if self.settings.notifications {
+            "on"
+        } else {
+            "off"
+        };
+        self.tell("Desktop notifications", state);
     }
 
     pub(super) fn enter(&mut self) -> Next {
@@ -100,7 +150,7 @@ impl App {
                 }
             }
             Tab::Updates if self.device.is_none() => {
-                let identifier = &self.models.rows[index][1];
+                let identifier = &self.models.rows[index][3];
                 let device = self
                     .catalog
                     .iter()
@@ -112,19 +162,20 @@ impl App {
             }
             Tab::Jailbreak => {
                 if let Some(tool) = self.jailbreak_tools[index] {
-                    self.log(match platform::open_url(tool.site) {
-                        Ok(()) => format!("opening {}", tool.site),
-                        Err(_) => format!("open this in your browser: {}", tool.site),
-                    });
+                    self.open_page(&tool.site);
                 }
             }
-            Tab::Install => {
+            Tab::Software => {
+                let Some(index) = index.checked_sub(self.installed.len()) else {
+                    self.log("this is installed; press x to remove it".into());
+                    return Next::Stay;
+                };
                 let (product, version) = match index {
                     0 => (Product::Driver, None),
                     1 => (Product::AppleDevices, None),
                     2 => (Product::Icloud, None),
                     3 => (Product::Itunes, None),
-                    _ => (Product::Itunes, Some(self.install.rows[index][1].clone())),
+                    _ => (Product::Itunes, Some(self.itunes[index - 4][1].clone())),
                 };
                 return Next::Leave(Outside::Install(product, version));
             }
@@ -146,7 +197,7 @@ impl App {
             Tab::Updates => &mut self.models,
             Tab::Releases => &mut self.releases,
             Tab::Jailbreak => &mut self.jailbreak,
-            Tab::Install => &mut self.install,
+            Tab::Software => &mut self.software,
         }
     }
 
@@ -160,7 +211,10 @@ impl App {
                 None => self.load_catalog(),
             },
             Tab::Releases => self.load_releases(),
-            Tab::Install => self.load_itunes(),
+            Tab::Software => {
+                self.load_itunes();
+                self.load_installed();
+            }
         }
         self.log("reloading".into());
     }

@@ -1,8 +1,9 @@
-//! Installs Apple's Windows software. Everything that is run must carry a valid
+//! Installs and removes Apple's Windows software. Everything that is run must carry a valid
 //! signature by Apple, wherever its address came from.
 
 mod cabinet;
 mod download;
+pub mod remove;
 mod windows;
 
 use std::{
@@ -17,15 +18,15 @@ use clap::ValueEnum;
 use crate::{
     Result,
     output::{print_json, print_table, prompt},
+    platform,
 };
 use cabinet::{DRIVER_FILE, extract_driver};
 use download::{download, is_apple};
-use windows::{CANCELLED, start, verify};
+use windows::{CANCELLED, RESTART_NEEDED, start, verify};
 
 /// Apple's permanent addresses for the current version
 const LATEST_64: &str = "https://www.apple.com/itunes/download/win64";
 const LATEST_32: &str = "https://www.apple.com/itunes/download/win32";
-const RESTART_NEEDED: i32 = 3010;
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Product {
@@ -108,6 +109,20 @@ pub fn run(client: &Client, mut options: Options, json: bool) -> Result<()> {
         }
     }
 
+    if !options.download_only
+        && let Some(helper) = platform::windows_helper()
+    {
+        let product = options.product.to_possible_value();
+        let product = product.as_ref().map_or("", |value| value.get_name());
+        let mut arguments = vec!["install", product];
+        if let Some(version) = &options.version {
+            arguments.extend(["--version", version]);
+        }
+        if options.yes {
+            arguments.push("--yes");
+        }
+        return platform::run_helper(&helper, &arguments);
+    }
     if !cfg!(windows) && !(options.download_only && uses_installer(options.product)) {
         return Err(if cfg!(target_os = "macos") {
             "macOS already includes the driver and iCloud, and Finder replaces iTunes"
@@ -228,7 +243,7 @@ fn store(name: &str, id: &str, options: &Options) -> Result<()> {
         Ok(status) if status.success() => Ok(()),
         Ok(_) => Err(format!("winget did not install {name}").into()),
         Err(_) => {
-            crate::platform::open_url(&format!("ms-windows-store://pdp/?ProductId={id}"))?;
+            platform::open_url(&format!("ms-windows-store://pdp/?ProductId={id}"))?;
             println!("Opened {name} in the Microsoft Store; choose Install there.");
             Ok(())
         }

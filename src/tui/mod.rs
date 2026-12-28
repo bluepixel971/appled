@@ -5,13 +5,15 @@ mod app;
 mod keys;
 mod list;
 mod lists;
+mod mouse;
 mod rows;
+mod sign_in;
 mod theme;
 mod view;
 mod work;
 
 use std::{
-    io,
+    io, panic,
     sync::mpsc::{self, Receiver},
     time::Duration,
 };
@@ -19,34 +21,73 @@ use std::{
 use appled::ipsw::Client;
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, Event, KeyEventKind},
+    crossterm::{
+        event::{
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
+        },
+        execute,
+    },
 };
 
-use crate::{
-    Result,
-    cli::{auth, icloud},
-    software,
-};
+use crate::{Result, settings::Settings, software};
 use app::{App, INTRO, Message, Next, Outside};
 
 const FRAME: Duration = Duration::from_millis(80);
 
 pub fn run() -> Result<()> {
     let (sender, receiver) = mpsc::channel();
-    let mut app = App::new(sender);
+    let mut app = App::new(sender, Settings::load());
+    app.update_appled();
     app.watch_devices();
     app.load_icloud();
     app.load_catalog();
-    app.load_releases();
+    app.watch_releases();
     app.load_itunes();
+    app.load_installed();
 
-    let mut terminal = ratatui::init();
+    // A crash would otherwise leave the terminal sending mouse events.
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        hook(info);
+    }));
+    let mut terminal = open();
     let result = app.main_loop(&mut terminal, &receiver);
-    ratatui::restore();
+    close();
     result
 }
 
+fn open() -> DefaultTerminal {
+    let terminal = ratatui::init();
+    // Everything also works without a mouse.
+    let _ = execute!(io::stdout(), EnableMouseCapture);
+    terminal
+}
+
+fn close() {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
+
 impl App {
+    fn event(&mut self, event: &Event) -> Next {
+        // Windows also reports when a key is let go.
+        let pressed = match event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            _ => false,
+        };
+        if pressed && self.start.elapsed() < INTRO {
+            self.start -= INTRO;
+            return Next::Stay;
+        }
+        match event {
+            Event::Key(key) if pressed => self.key(*key),
+            Event::Mouse(mouse) => self.mouse(*mouse),
+            _ => Next::Stay,
+        }
+    }
+
     fn main_loop(
         &mut self,
         terminal: &mut DefaultTerminal,
@@ -60,31 +101,25 @@ impl App {
             if !event::poll(FRAME)? {
                 continue;
             }
-            // Windows also reports when a key is let go.
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind == KeyEventKind::Release {
-                continue;
+            // Moving the mouse sends many events; drawing after each would lag.
+            let mut next = self.event(&event::read()?);
+            while matches!(next, Next::Stay) && event::poll(Duration::ZERO)? {
+                next = self.event(&event::read()?);
             }
-            if self.start.elapsed() < INTRO {
-                self.start -= INTRO;
-                continue;
-            }
-            match self.key(key) {
+            match next {
                 Next::Stay => {}
                 Next::Quit => return Ok(()),
                 Next::Leave(outside) => {
-                    ratatui::restore();
+                    close();
                     let result = match outside {
-                        Outside::Login => icloud::profiles().and_then(|profiles| {
-                            auth::run(auth::Command::Login, &profiles, &[], false)
-                        }),
                         Outside::Install(product, version) => software::run(
                             &Client::new(),
                             software::Options::new(product, version),
                             false,
                         ),
+                        Outside::Remove(product) => {
+                            software::remove::run(&software::remove::Options::new(product), false)
+                        }
                     };
                     match &result {
                         Ok(()) => self.log("done".into()),
@@ -95,8 +130,9 @@ impl App {
                     }
                     println!("\nPress Enter to return to appled.");
                     io::stdin().read_line(&mut String::new())?;
-                    *terminal = ratatui::init();
+                    *terminal = open();
                     self.load_icloud();
+                    self.load_installed();
                 }
             }
         }
@@ -110,16 +146,16 @@ mod tests {
     use std::time::Instant;
 
     use appled::ipsw::Device;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent};
 
     use super::{
         app::{Message, TABS},
         *,
     };
-    use crate::software::Product;
+    use crate::{devices::Event, software::Product};
 
     fn app() -> App {
-        let mut app = App::new(mpsc::channel().0);
+        let mut app = App::new(mpsc::channel().0, Settings::default());
         app.start -= INTRO;
         app.receive(Message::Catalog(Ok(["iPhone14,2", "iPad13,1"]
             .map(|identifier| Device {
@@ -163,7 +199,10 @@ mod tests {
         for c in "ipad13".chars() {
             press(&mut app, KeyCode::Char(c));
         }
-        assert_eq!(app.models.rows, [["Model iPad13,1", "iPad13,1"]]);
+        assert_eq!(
+            app.models.rows,
+            [["Model iPad13,1", "available", "14.0 to 17.3.1", "iPad13,1"]]
+        );
         press(&mut app, KeyCode::Char('q'));
         assert!(app.models.rows.is_empty());
     }
@@ -172,7 +211,8 @@ mod tests {
     fn filter_applies_to_the_models() {
         let mut app = app();
         press(&mut app, KeyCode::Char('f'));
-        assert_eq!(app.models.rows, [["Model iPhone14,2", "iPhone14,2"]]);
+        assert_eq!(app.models.rows.len(), 1);
+        assert_eq!(app.models.rows[0][3], "iPhone14,2");
         assert!(screen(&mut app, 100, 30).contains("/ iPhone"));
         press(&mut app, KeyCode::Char('F'));
         assert_eq!(app.models.rows.len(), 2);
@@ -187,11 +227,116 @@ mod tests {
         // Arrows change the category here, but not on a tab without categories.
         press(&mut app, KeyCode::Right);
         assert_eq!(app.filter, 1);
-        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('6'));
         press(&mut app, KeyCode::Right);
         assert_eq!(app.filter, 1);
+    }
+
+    #[test]
+    fn lists_every_jailbreak_by_kind_of_device() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('5'));
         assert!(screen(&mut app, 120, 40).contains("Dopamine"));
         assert_eq!(app.jailbreak.rows.len(), app.jailbreak_tools.len());
+        let all = app.jailbreak.rows.len();
+        press(&mut app, KeyCode::Right);
+        assert!((1..all).contains(&app.jailbreak.rows.len()));
+        assert_eq!(app.jailbreak.rows.len(), app.jailbreak_tools.len());
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) -> Next {
+        app.event(&event::Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    /// Where a text is on the screen
+    fn find(screen: &str, text: &str) -> (u16, u16) {
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let at = line.find(text)?;
+                // The first character is a quote.
+                Some((line[..at].chars().count() as u16 - 1, row as u16))
+            })
+            .unwrap_or_else(|| panic!("no {text:?} in\n{screen}"))
+    }
+
+    #[test]
+    fn the_mouse_hits_what_is_shown() {
+        let mut app = app();
+        let shown = screen(&mut app, 120, 40);
+        let (x, y) = find(&shown, "3:UPDATES");
+        click(&mut app, x, y);
+        assert!(app.tab == app::Tab::Updates);
+
+        let shown = screen(&mut app, 120, 40);
+        let (x, y) = find(&shown, "Model iPad13,1");
+        click(&mut app, x, y);
+        assert_eq!(app.models.state.selected(), Some(1));
+        // Clicking twice opens it.
+        click(&mut app, x, y);
+        assert_eq!(app.device.as_ref().unwrap().identifier, "iPad13,1");
+
+        app.device = None;
+        let (x, y) = find(&screen(&mut app, 120, 40), " iPad   ");
+        click(&mut app, x, y);
+        assert_eq!(app::FILTERS[app.filter].0, "iPad");
+    }
+
+    #[test]
+    fn the_mouse_hits_rows_of_a_scrolled_list() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('5'));
+        screen(&mut app, 120, 30);
+        press(&mut app, KeyCode::End);
+        screen(&mut app, 120, 30);
+        for _ in 0..12 {
+            press(&mut app, KeyCode::Up);
+        }
+        let shown = screen(&mut app, 120, 30);
+        assert!(app.jailbreak.state.offset() > 0);
+        let places: Vec<_> = app.places.rows.iter().map(|(p, row)| (p.y, *row)).collect();
+        assert!(places.len() > 5);
+        for (y, row) in places {
+            let line = shown.lines().nth(usize::from(y)).unwrap();
+            assert!(line.contains(&app.jailbreak.rows[row][0]), "{row}: {line}");
+        }
+    }
+
+    #[test]
+    fn signs_in_without_showing_the_password() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('a'));
+        for c in "q@example.com".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        for c in "sesame".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("q@example.com") && shown.contains("••••••_"));
+        assert!(!shown.contains("sesame"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.sign_in.is_none());
+    }
+
+    #[test]
+    fn events_show_for_a_moment() {
+        let mut app = app();
+        let event = Event::Connected("Test (iPhone 16) on USB".into());
+        app.receive(Message::Scan(Vec::new(), vec![event]));
+        assert_eq!(app.toasts.len(), 1);
+        assert!(screen(&mut app, 100, 30).contains("Connected"));
+        app.toasts[0].since -= Duration::from_secs(60);
+        screen(&mut app, 100, 30);
+        assert!(app.toasts.is_empty());
     }
 
     #[test]

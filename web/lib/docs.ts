@@ -24,16 +24,22 @@ export const SECTIONS: Section[] = [
     table: {
       head: ["Key", "Action"],
       rows: [
-        ["1 to 6, Tab", "Switch between Scan, iCloud, Updates, Releases, Jailbreak and Install"],
+        ["1 to 6, Tab", "Switch between Scan, iCloud, Updates, Releases, Jailbreak and Software"],
         ["← →", "Choose a category, such as iPhone or Mac"],
         ["↑ ↓", "Move through the list"],
         ["Enter", "Open or install what is selected"],
         ["/", "Search the device models (Updates)"],
-        ["s, a", "Play a sound, add an account (iCloud)"],
+        ["a, c", "Sign in, create an account (iCloud)"],
+        ["s, x", "Play a sound, sign out (iCloud)"],
+        ["x", "Remove what is selected (Software)"],
+        ["n", "Turn desktop notifications on or off"],
         ["r", "Reload"],
         ["Esc, q", "Go back, quit"],
       ],
     },
+    after: [
+      "The mouse works as well: click tabs, categories and rows, click a row twice to open it, right-click to go back, and scroll. To select text, hold Shift while you drag.",
+    ],
   },
   {
     id: "scan",
@@ -78,7 +84,7 @@ export const SECTIONS: Section[] = [
       },
       {
         usage: "appled devices [search]",
-        about: "List the known device models.",
+        about: "List the known device models, and on which versions they can be jailbroken.",
         options: [ONLY],
         examples: ["appled devices pro --only ipad"],
       },
@@ -109,7 +115,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "install-software",
-    title: "Install Apple software",
+    title: "Install and remove Apple software",
     intro: [
       "For Windows. iTunes and the driver are downloaded from Apple, and only run if their signature by Apple is valid. iCloud and Apple Devices come from the Microsoft Store.",
     ],
@@ -125,6 +131,13 @@ export const SECTIONS: Section[] = [
         ],
         examples: ["appled install driver", "appled install itunes --version 12.9"],
       },
+      {
+        usage: "appled uninstall [driver|itunes|icloud|apple-devices|extras]",
+        about:
+          "Remove Apple software. Without a name, list what is installed. extras are the parts iTunes leaves behind, such as Bonjour.",
+        options: [["--yes", "Do not ask for confirmation."]],
+        examples: ["appled uninstall", "appled uninstall itunes"],
+      },
     ],
     after: ["On Linux, install the usbmuxd package instead. macOS has everything built in."],
   },
@@ -137,7 +150,8 @@ export const SECTIONS: Section[] = [
     entries: [
       {
         usage: "appled icloud auth login",
-        about: "Sign in. appled asks for your password and a verification code.",
+        about:
+          "Sign in. appled asks for your password and a verification code. Tap Allow on one of your devices to see the code, or type sms for a text message.",
       },
       {
         usage: "appled icloud auth register",
@@ -193,6 +207,24 @@ export const SECTIONS: Section[] = [
     ],
   },
   {
+    id: "notifications",
+    title: "Notifications",
+    entries: [
+      {
+        usage: "appled notify",
+        about:
+          "Show a desktop notification when a device connects or disconnects and when Apple releases something, until you press Ctrl+C.",
+        options: [["--test", "Only show an example."], ONLY],
+        examples: ["appled notify --only iphone"],
+      },
+      {
+        usage: "appled settings notifications <on|off>",
+        about: "Also show the messages of the full-screen interface on the desktop.",
+      },
+    ],
+    after: ["On Linux this needs notify-send, from the package libnotify-bin."],
+  },
+  {
     id: "scripts",
     title: "Use it in scripts",
     intro: [
@@ -212,7 +244,7 @@ export const SECTIONS: Section[] = [
       {
         usage: "appled mcp",
         about:
-          "Run as an MCP server for Claude and other AI apps, which start it themselves. The MCP page explains how to connect it. Needs appled 0.1.1 or later.",
+          "Run as an MCP server for Claude and other AI apps, which start it themselves. The MCP page explains how to connect it.",
       },
     ],
   },
@@ -225,9 +257,14 @@ export const SECTIONS: Section[] = [
         about: "Replace appled with the latest release, after verifying its checksum.",
         options: [["--check", "Only tell whether there is a new version."]],
       },
+      {
+        usage: "appled settings auto-update <on|off>",
+        about:
+          "appled looks for a new version once a day when you use it, and installs it in the background. The next start uses it. This is on unless you turn it off.",
+      },
     ],
     after: [
-      "A copy you built yourself cannot do this; it says so. To remove appled, delete the file. Sign out first with appled icloud auth disconnect --profile all.",
+      "To remove appled, delete the file. Sign out first with appled icloud auth disconnect --profile all.",
     ],
   },
   {
@@ -246,7 +283,7 @@ export const SECTIONS: Section[] = [
         ],
         [
           "No USB devices in WSL",
-          "WSL has no access to USB. Put appled.exe, the Windows version, next to appled or in your PATH, and appled uses it to find devices (0.1.1 or later).",
+          "WSL has no access to USB. Put appled.exe, the Windows version, next to appled or in your PATH, and appled uses it to find devices.",
         ],
         [
           "Apple TV or HomePod is missing",

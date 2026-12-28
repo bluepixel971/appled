@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, error::Error, thread};
 
-use appled::ipsw::{Client, Device, Firmware, FirmwareKind, ReleaseDay, is_model_number};
+use appled::{
+    ipsw::{Client, Device, Firmware, FirmwareKind, ReleaseDay, is_model_number},
+    jailbreak,
+};
 use clap::ValueEnum;
 
 use crate::{Result, filter::Filter};
@@ -185,6 +188,18 @@ pub fn group_by_build(firmwares: &[Firmware]) -> Vec<Build<'_>> {
         }
     }
     builds
+}
+
+/// Whether a model can be jailbroken, and on which versions
+pub fn jailbreak_cells(identifier: &str) -> [String; 2] {
+    let versions = jailbreak::versions(identifier);
+    let state = match (&versions, jailbreak::availability(identifier, None)) {
+        (Some(_), _) => "available",
+        (None, Some(_)) => "unavailable",
+        (None, None) => "-",
+    };
+    let versions = versions.map_or_else(|| "-".into(), |range| range.to_string());
+    [state.into(), versions]
 }
 
 #[cfg(test)]

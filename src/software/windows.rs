@@ -1,14 +1,11 @@
 //! Runs installers and other Windows programs, and checks who signed them.
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::Path;
 
-use crate::Result;
+use crate::{Result, platform};
 
 pub const CANCELLED: i32 = 1602;
+pub const RESTART_NEEDED: i32 = 3010;
 
 /// Fails unless the file has a valid signature by Apple.
 pub fn verify(file: &Path) -> Result<()> {
@@ -16,11 +13,11 @@ pub fn verify(file: &Path) -> Result<()> {
         eprintln!("warning: signatures can only be checked on Windows");
         return Ok(());
     }
-    let output = powershell(
+    let output = platform::powershell(
         "$s = Get-AuthenticodeSignature -LiteralPath $env:APPLED_FILE; \
          $s.Status; $s.SignerCertificate.Subject",
-        file,
     )
+    .env("APPLED_FILE", file)
     .output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !is_signed_by_apple(&text) {
@@ -40,34 +37,35 @@ fn is_signed_by_apple(output: &str) -> bool {
 
 /// Runs an installer and returns its exit code.
 pub fn start(file: &Path) -> Result<i32> {
-    // Start-Process asks for administrator rights where needed.
-    let script = if file.extension().is_some_and(|extension| extension == "msi") {
-        "$p = Start-Process msiexec.exe -Verb RunAs -Wait -PassThru \
-         -ArgumentList '/i', ('\"' + $env:APPLED_FILE + '\"'), '/passive', '/norestart'; \
-         exit $p.ExitCode"
-    } else {
-        "$p = Start-Process -FilePath $env:APPLED_FILE -Wait -PassThru; exit $p.ExitCode"
-    };
-    let script =
-        format!("$ErrorActionPreference = 'Stop'; try {{ {script} }} catch {{ exit {CANCELLED} }}");
-    let status = powershell(&script, file).status()?;
+    if file.extension().is_some_and(|extension| extension == "msi") {
+        let file = format!("\"{}\"", file.display());
+        return administrator("msiexec.exe", &["/i", &file, "/passive", "/norestart"]);
+    }
+    // It asks for administrator rights by itself.
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ \
+         $p = Start-Process -FilePath $env:APPLED_FILE -Wait -PassThru; exit $p.ExitCode \
+         }} catch {{ exit {CANCELLED} }}"
+    );
+    let status = platform::powershell(&script)
+        .env("APPLED_FILE", file)
+        .status()?;
     Ok(status.code().unwrap_or(-1))
 }
 
-/// The file is handed over in the environment, so its name is never read as code.
-pub fn powershell(script: &str, file: &Path) -> Command {
-    let mut command = Command::new(system_program(r"WindowsPowerShell\v1.0\powershell.exe"));
-    command
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("APPLED_FILE", file)
-        // Set by PowerShell 7, and keeps this older one from finding its modules
-        .env_remove("PSModulePath");
-    command
-}
-
-pub fn system_program(name: &str) -> PathBuf {
-    let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    Path::new(&root).join("System32").join(name)
+/// Runs a program of Windows as administrator and returns its exit code.
+pub fn administrator(program: &str, arguments: &[&str]) -> Result<i32> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ \
+         $p = Start-Process $env:APPLED_PROGRAM -Verb RunAs -Wait -PassThru \
+         -ArgumentList $env:APPLED_ARGUMENTS; exit $p.ExitCode \
+         }} catch {{ exit {CANCELLED} }}"
+    );
+    let status = platform::powershell(&script)
+        .env("APPLED_PROGRAM", platform::system_program(program))
+        .env("APPLED_ARGUMENTS", arguments.join(" "))
+        .status()?;
+    Ok(status.code().unwrap_or(-1))
 }
 
 #[cfg(test)]

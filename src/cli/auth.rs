@@ -12,7 +12,7 @@ use crate::{
 };
 
 const CODE_ATTEMPTS: usize = 3;
-const REGISTER_PAGE: &str = "https://account.apple.com/account";
+pub const REGISTER_PAGE: &str = "https://account.apple.com/account";
 const SANDBOX_PAGE: &str = "https://appstoreconnect.apple.com/access/users/sandbox";
 
 #[derive(Subcommand)]
@@ -100,15 +100,19 @@ fn login(profiles: &Profiles) -> Result<()> {
 }
 
 fn verify(mut two_factor: TwoFactor) -> Result<Session> {
-    println!(
-        "\nApple needs a verification code. If none appeared on your devices, get one on your\n\
-         iPhone in Settings > [your name] > Sign-In & Security > Get Verification Code."
-    );
     let can_text = !two_factor.phones().is_empty();
+    println!(
+        "\nApple needs a verification code. {}",
+        if two_factor.pushed() {
+            "Tap Allow on one of your Apple devices to see it."
+        } else {
+            "Apple could not show one on your devices."
+        }
+    );
     let question = if can_text {
-        "6-digit code (or \"sms\" for a text message): "
+        "6-digit code (\"again\" to resend, \"sms\" for a text message): "
     } else {
-        "6-digit code: "
+        "6-digit code (\"again\" to resend): "
     };
     let mut attempts = 0;
     while attempts < CODE_ATTEMPTS {
@@ -120,11 +124,17 @@ fn verify(mut two_factor: TwoFactor) -> Result<Session> {
             println!("Sent a code to {}.", printable(&phone.number));
             continue;
         }
-        let code: String = answer.chars().filter(|c| !c.is_whitespace()).collect();
-        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-            println!("The code has 6 digits.");
+        if answer.eq_ignore_ascii_case("again") {
+            match two_factor.push() {
+                Ok(()) => println!("Sent again to your Apple devices."),
+                Err(err) => println!("Apple did not send it: {err}"),
+            }
             continue;
         }
+        let Some(code) = code(&answer) else {
+            println!("The code has 6 digits.");
+            continue;
+        };
         attempts += 1;
         match two_factor.submit(&code) {
             Ok(()) => return Ok(two_factor.finish()?),
@@ -133,6 +143,24 @@ fn verify(mut two_factor: TwoFactor) -> Result<Session> {
         }
     }
     Err(Error::WrongCode.into())
+}
+
+/// Apple shows codes with a space in the middle.
+pub fn code(answer: &str) -> Option<String> {
+    let code: String = answer.chars().filter(|c| !c.is_whitespace()).collect();
+    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+}
+
+/// Deletes the saved sign-in. Returns whether Apple confirmed the end of it.
+pub fn sign_out(profiles: &Profiles, number: u32) -> Result<bool> {
+    let file = profiles.file(number);
+    Ok(match Session::load(&file) {
+        Ok(session) => session.sign_out()?,
+        Err(_) => {
+            Session::forget(&file)?;
+            false
+        }
+    })
 }
 
 fn choose_phone(two_factor: &TwoFactor) -> Result<usize> {
@@ -266,14 +294,7 @@ fn list(profiles: &[Profile], json: bool) -> Result<()> {
 
 fn disconnect(profiles: &Profiles, selected: &[String]) -> Result<()> {
     for profile in choose(profiles, selected)? {
-        let file = profiles.file(profile.number);
-        let confirmed = match Session::load(&file) {
-            Ok(session) => session.sign_out()?,
-            Err(_) => {
-                Session::forget(&file)?;
-                false
-            }
-        };
+        let confirmed = sign_out(profiles, profile.number)?;
         println!("Disconnected {}.", describe(&profile));
         if !confirmed {
             println!("  Apple did not confirm it; you can check at https://account.apple.com");

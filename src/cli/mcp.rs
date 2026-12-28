@@ -306,11 +306,12 @@ fn scan_devices(client: &Client, args: ScanDevices) -> Result<Value> {
         .iter()
         .map(|found| {
             // Serial numbers and addresses stay out, as this goes to an AI service.
-            let [connection, name, model, os, mode, _] = found.row();
+            let [connection, name, jailbreak, model, os, mode, _] = found.row();
             let known = |text: String| (text != "-").then(|| printable(&text));
             json!({
                 "connection": connection,
                 "name": known(name),
+                "jailbreak": known(jailbreak),
                 "model": known(model),
                 "identifier": found.device.identifier,
                 "os": known(os),

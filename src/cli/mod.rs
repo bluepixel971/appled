@@ -10,14 +10,20 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 
 use crate::{
-    Result, catalog::UpdateKind, filter::Filter, output::print_json, platform, software, tui,
-    update,
+    Result,
+    catalog::UpdateKind,
+    filter::Filter,
+    output::{print_json, print_table},
+    platform, settings,
+    settings::Settings,
+    software, tui, update,
 };
 
 pub mod auth;
 mod catalog;
 pub mod icloud;
 mod mcp;
+mod notify;
 mod scan;
 
 #[derive(Parser)]
@@ -58,6 +64,17 @@ enum Command {
     },
     /// Download and install iTunes, iCloud or only the device driver (Windows)
     Install(software::Options),
+    /// List and remove Apple software (Windows)
+    Uninstall(software::remove::Options),
+    /// Show desktop notifications when devices come or go and Apple releases something
+    Notify(notify::Options),
+    /// Show or change the settings
+    Settings {
+        /// Setting to change
+        #[arg(requires = "value")]
+        name: Option<settings::Name>,
+        value: Option<settings::Switch>,
+    },
     /// List Apple devices, optionally only those matching a search
     Devices {
         /// Part of a name or identifier, e.g. "iphone 13"
@@ -94,6 +111,12 @@ enum Command {
     /// Print the devices as lines of JSON, for the Linux version of appled in WSL
     #[command(hide = true)]
     DetectStream,
+    /// Show one desktop notification, for the Linux version of appled in WSL
+    #[command(hide = true)]
+    NotifyShow { title: String, body: String },
+    /// Install a new version if one is due
+    #[command(hide = true)]
+    AutoUpdate,
     /// Update appled itself to the latest version
     Update {
         /// Only report whether a new version is available
@@ -114,6 +137,9 @@ impl Cli {
             }
             return Ok(Self::command().print_help()?);
         };
+        if command.is_for_people() && !json && io::stdout().is_terminal() {
+            update::auto_in_background();
+        }
         match command {
             Command::Scan { once, time, filter } => {
                 if once || json || !io::stdout().is_terminal() {
@@ -138,10 +164,57 @@ impl Cli {
             Command::Releases { days, filter } => catalog::releases(&client, days, &filter, json),
             Command::Mcp => mcp::run(&client),
             Command::DetectStream => scan::stream(),
+            Command::NotifyShow { title, body } => crate::notify::show(&title, &body),
+            Command::AutoUpdate => update::auto().map(drop),
+            Command::Uninstall(options) => software::remove::run(&options, json),
+            Command::Notify(options) => notify::run(&client, &options),
+            Command::Settings { name, value } => change_settings(name.zip(value), json),
             Command::Update { check } => update(check, json),
             Command::Info => info(json),
         }
     }
+}
+
+impl Command {
+    /// False for commands that programs run, and for updating itself
+    fn is_for_people(&self) -> bool {
+        !matches!(
+            self,
+            Self::Mcp
+                | Self::DetectStream
+                | Self::NotifyShow { .. }
+                | Self::AutoUpdate
+                | Self::Update { .. }
+                | Self::Settings { .. }
+        )
+    }
+}
+
+fn change_settings(change: Option<(settings::Name, settings::Switch)>, json: bool) -> Result<()> {
+    let mut settings = Settings::load();
+    if let Some((name, switch)) = change {
+        settings.set(name, switch == settings::Switch::On);
+        settings.save()?;
+    }
+    if json {
+        return print_json(&settings);
+    }
+    let show = |on: bool| if on { "on" } else { "off" }.to_owned();
+    print_table(
+        ["SETTING", "VALUE", "ABOUT"],
+        [
+            [
+                "auto-update".into(),
+                show(settings.auto_update),
+                "install new versions of appled without asking".into(),
+            ],
+            [
+                "notifications".into(),
+                show(settings.notifications),
+                "show those of the full-screen interface on the desktop too".into(),
+            ],
+        ],
+    )
 }
 
 fn update(check: bool, json: bool) -> Result<()> {
@@ -156,6 +229,13 @@ fn update(check: bool, json: bool) -> Result<()> {
     let updater = update::Updater::new()?;
     let newer = updater.is_newer();
     let updated = newer && !check;
+    if newer && !updater.has_file() {
+        return Err(format!(
+            "appled {} is out, but not yet for this system; try again later",
+            updater.latest()
+        )
+        .into());
+    }
     if updated {
         if !json {
             writeln!(io::stdout(), "Downloading appled {}...", updater.latest())?;

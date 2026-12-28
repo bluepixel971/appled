@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    thread,
+    fmt, thread,
     time::{Duration, Instant},
 };
 
@@ -10,6 +10,7 @@ use appled::{
     detect::{Connection, Detected, Mode, Scanner},
     family::{Family, Os},
     ipsw::{Client, Device},
+    jailbreak::{self, Availability},
 };
 use serde::Serialize;
 
@@ -21,9 +22,10 @@ const CATALOG_RETRY: Duration = Duration::from_secs(30);
 /// Devices found this soon after the start were there all along.
 const SETTLE: Duration = Duration::from_secs(4);
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-pub const HEADER: [&str; 6] = [
+pub const HEADER: [&str; 7] = [
     "CONNECTION",
     "NAME",
+    "JAILBREAK",
     "MODEL",
     "OS",
     "MODE",
@@ -50,6 +52,24 @@ pub fn find(client: &Client, listen: Duration) -> (Vec<Found>, Vec<String>) {
     (Names::new(client).resolve(scan.devices), warnings)
 }
 
+/// Something to tell the user
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Connected(String),
+    Disconnected(String),
+    Warning(String),
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected(device) => write!(f, "+ connected     {device}"),
+            Self::Disconnected(device) => write!(f, "- disconnected  {device}"),
+            Self::Warning(text) => write!(f, "warning: {text}"),
+        }
+    }
+}
+
 /// Follows which devices come and go.
 pub struct Watcher<'a> {
     filter: Filter,
@@ -74,7 +94,7 @@ impl<'a> Watcher<'a> {
     }
 
     /// The present devices, and what to log about changes since the last call.
-    pub fn poll(&mut self) -> (Vec<Found>, Vec<String>) {
+    pub fn poll(&mut self) -> (Vec<Found>, Vec<Event>) {
         if !self.scanner.started() {
             self.start = Instant::now();
         }
@@ -84,20 +104,20 @@ impl<'a> Watcher<'a> {
         let mut log = Vec::new();
         for warning in scan.warnings {
             if self.warned.insert(warning.clone()) {
-                log.push(format!("warning: {warning}"));
+                log.push(Event::Warning(warning));
             }
         }
         let now: HashMap<_, _> = found.iter().map(|f| (f.device.key(), f.label())).collect();
         if self.start.elapsed() > SETTLE {
             for (key, label) in &now {
                 if !self.present.contains_key(key) {
-                    log.push(format!("+ connected     {label}"));
+                    log.push(Event::Connected(label.clone()));
                 }
             }
         }
         for (key, label) in &self.present {
             if !now.contains_key(key) {
-                log.push(format!("- disconnected  {label}"));
+                log.push(Event::Disconnected(label.clone()));
             }
         }
         self.present = now;
@@ -115,7 +135,7 @@ pub struct Found {
 }
 
 impl Found {
-    pub fn row(&self) -> [String; 6] {
+    pub fn row(&self) -> [String; 7] {
         let device = &self.device;
         let or_dash = |value: Option<&String>| value.map_or("-", String::as_str).to_owned();
         let os = device.os_version.as_ref().map(|version| {
@@ -132,11 +152,19 @@ impl Found {
         [
             self.connection().to_owned(),
             or_dash(device.name.as_ref()),
+            self.jailbreak()
+                .map_or_else(|| "-".into(), |jailbreak| jailbreak.to_string()),
             or_dash(self.model.as_ref().or(device.identifier.as_ref())),
             or_dash(os.as_ref()),
             mode.to_owned(),
             or_dash(device.serial.as_ref().or(device.addresses.first())),
         ]
+    }
+
+    /// Whether it can be jailbroken on the version it runs
+    fn jailbreak(&self) -> Option<Availability> {
+        let version = self.device.os_version.as_deref();
+        jailbreak::availability(self.device.identifier.as_deref()?, version)
     }
 
     pub fn passes(&self, filter: &Filter) -> bool {

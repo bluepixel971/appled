@@ -1,4 +1,7 @@
-use appled::icloud::{Error, FindMy, Profile, Profiles, RemoteDevice, Session, Status};
+use appled::{
+    icloud::{Error, FindMy, Profile, Profiles, RemoteDevice, Session, Status},
+    jailbreak,
+};
 use clap::Subcommand;
 use serde::Serialize;
 
@@ -154,11 +157,24 @@ fn print_devices(devices: &[RemoteDevice]) -> Result<()> {
     print_table(HEADER, devices.iter().map(row))
 }
 
-pub const HEADER: [&str; 5] = ["NAME", "MODEL", "STATUS", "BATTERY", "LOCATION"];
+pub const HEADER: [&str; 6] = [
+    "NAME",
+    "JAILBREAK",
+    "MODEL",
+    "STATUS",
+    "BATTERY",
+    "LOCATION",
+];
 
-pub fn row(device: &RemoteDevice) -> [String; 5] {
+pub fn row(device: &RemoteDevice) -> [String; 6] {
     [
         device.name.clone().unwrap_or_else(|| "-".into()),
+        // Find My does not tell the version.
+        device
+            .identifier
+            .as_deref()
+            .and_then(|identifier| jailbreak::availability(identifier, None))
+            .map_or_else(|| "-".into(), |jailbreak| jailbreak.to_string()),
         device
             .model
             .clone()

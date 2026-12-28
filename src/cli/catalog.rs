@@ -9,7 +9,7 @@ use crate::{
     Result,
     catalog::{
         BUILD_HEADER, Build, UpdateKind, fetch_releases, fetch_updates, find_device,
-        group_by_build, identified, matches_search,
+        group_by_build, identified, jailbreak_cells, matches_search,
     },
     filter::Filter,
     output::{print_json, print_table},
@@ -28,8 +28,11 @@ pub fn devices(client: &Client, search: Option<&str>, filter: &Filter, json: boo
         return print_json(&devices);
     }
     print_table(
-        ["IDENTIFIER", "NAME"],
-        devices.into_iter().map(|d| [d.identifier, d.name]),
+        ["IDENTIFIER", "NAME", "JAILBREAK", "ON VERSIONS"],
+        devices.into_iter().map(|device| {
+            let [jailbreak, versions] = jailbreak_cells(&device.identifier);
+            [device.identifier, device.name, jailbreak, versions]
+        }),
     )
 }
 

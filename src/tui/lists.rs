@@ -2,12 +2,7 @@
 
 use std::cmp::Reverse;
 
-use appled::{
-    detect::Connection,
-    icloud::RemoteDevice,
-    ipsw::Device,
-    jailbreak::{self, Chips},
-};
+use appled::{detect::Connection, family::Family, icloud::RemoteDevice, ipsw::Device, jailbreak};
 use ratatui::widgets::TableState;
 
 use super::{
@@ -15,7 +10,12 @@ use super::{
     list::grouped,
     rows::{generation, line, release_row},
 };
-use crate::{catalog::matches_search, cli::icloud, devices, filter::Filter};
+use crate::{
+    catalog::{jailbreak_cells, matches_search},
+    cli::icloud,
+    devices,
+    filter::Filter,
+};
 
 impl App {
     pub(super) fn filter(&self) -> Filter {
@@ -26,9 +26,9 @@ impl App {
 
     pub(super) fn has_categories(&self) -> bool {
         match self.tab {
-            Tab::Scan | Tab::Icloud | Tab::Releases => true,
+            Tab::Scan | Tab::Icloud | Tab::Releases | Tab::Jailbreak => true,
             Tab::Updates => self.device.is_none(),
-            Tab::Jailbreak | Tab::Install => false,
+            Tab::Software => false,
         }
     }
 
@@ -45,6 +45,13 @@ impl App {
                 .iter()
                 .filter(|(_, release)| filter.allows_systems(&release.systems))
                 .count(),
+            Tab::Jailbreak => jailbreak::tools()
+                .iter()
+                .filter(|tool| {
+                    let wanted = |device: &str| filter.allows_identifier(Some(device));
+                    tool.covers(wanted).is_some()
+                })
+                .count(),
             _ => self
                 .catalog
                 .iter()
@@ -56,16 +63,17 @@ impl App {
         }
     }
 
-    pub(super) fn change_filter(&mut self, by: usize) {
+    pub(super) fn set_filter(&mut self, filter: usize) {
         if !self.has_categories() {
             return;
         }
-        self.filter = (self.filter + by) % FILTERS.len();
-        for list in [&mut self.models, &mut self.releases] {
+        self.filter = filter % FILTERS.len();
+        for list in [&mut self.models, &mut self.releases, &mut self.jailbreak] {
             list.state = TableState::default();
         }
         self.show_found();
         self.show_icloud();
+        self.show_jailbreak();
         self.filter_models();
         self.show_releases();
     }
@@ -127,7 +135,13 @@ impl App {
         shown
             .sort_by_cached_key(|device| (line(device).0, Reverse(generation(&device.identifier))));
         let groups = grouped(shown.into_iter().map(|device| {
-            let row = vec![device.name.clone(), device.identifier.clone()];
+            let [jailbreak, versions] = jailbreak_cells(&device.identifier);
+            let row = vec![
+                device.name.clone(),
+                jailbreak,
+                versions,
+                device.identifier.clone(),
+            ];
             (line(device).1.to_owned(), row)
         }));
         self.models.set(groups);
@@ -137,71 +151,78 @@ impl App {
     }
 
     pub(super) fn show_jailbreak(&mut self) {
-        let mut tools = Vec::new();
+        let mut opens = Vec::new();
         let mut present = Vec::new();
-        for found in &self.found {
-            let Some(chips) = found.device.identifier.as_deref().and_then(Chips::of) else {
+        for found in self.shown_found() {
+            let Some(identifier) = found.device.identifier.as_deref() else {
                 continue;
             };
-            let [_, name, model, os, ..] = found.row();
+            let version = found.device.os_version.as_deref();
+            let Some(availability) = jailbreak::availability(identifier, version) else {
+                continue;
+            };
+            let [_, name, _, model, os, ..] = found.row();
             let device = if model == "-" { name } else { model };
-            let Some(version) = &found.device.os_version else {
-                present.push(
-                    [&device, "-", "unknown", "unlock it to read the version"]
-                        .map(str::to_owned)
-                        .to_vec(),
-                );
-                tools.push(None);
-                continue;
-            };
-            let supported = chips.tools(version);
-            if supported.is_empty() {
-                present.push(
-                    [&device, &os, "none", "not supported by these tools"]
-                        .map(str::to_owned)
-                        .to_vec(),
-                );
-                tools.push(None);
+            let mut tools = version
+                .into_iter()
+                .flat_map(|version| jailbreak::tools_for(identifier, version))
+                .peekable();
+            if tools.peek().is_none() {
+                present.push(vec![
+                    availability.to_string(),
+                    os.clone(),
+                    "-".into(),
+                    device.clone(),
+                ]);
+                opens.push(None);
             }
-            for tool in supported {
-                present.push(
-                    [&device, &os, tool.name, tool.about]
-                        .map(str::to_owned)
-                        .to_vec(),
-                );
-                tools.push(Some(tool));
+            for tool in tools {
+                present.push(vec![
+                    tool.name.clone(),
+                    os.clone(),
+                    tool.kind.clone(),
+                    device.clone(),
+                ]);
+                opens.push(Some(tool));
             }
         }
-        let table = jailbreak::SUPPORT.iter().map(|support| {
-            tools.push(Some(support.tool));
-            let version = match support.to {
-                Some(to) => format!("{} to {to}", support.from),
-                None => format!("{} and later", support.from),
-            };
-            let row = vec![
-                support.chips.devices().to_owned(),
-                version,
-                support.tool.name.to_owned(),
-                support.tool.about.to_owned(),
-            ];
-            (format!("Chip {}", support.chips.name()), row)
-        });
         let mut groups = vec![("Your devices".to_owned(), present)];
-        groups.extend(grouped(table));
-        let newer = [Chips::Newer.devices(), "any", "none", "no tool exists yet"];
-        groups.push((
-            format!("Chip {}", Chips::Newer.name()),
-            vec![newer.map(str::to_owned).to_vec()],
-        ));
-        tools.push(None);
-        self.jailbreak_tools = tools;
+
+        let filter = self.filter();
+        for (family, heading) in [
+            (Family::IPhone, "iPhone"),
+            (Family::IPad, "iPad"),
+            (Family::AppleTv, "Apple TV"),
+            (Family::HomePod, "HomePod"),
+            (Family::Watch, "Apple Watch"),
+            (Family::IPod, "iPod touch"),
+        ] {
+            let wanted = |device: &str| {
+                Family::of(device) == Some(family) && filter.allows_identifier(Some(device))
+            };
+            let mut rows = Vec::new();
+            for tool in jailbreak::tools() {
+                if let Some((models, versions)) = tool.covers(wanted) {
+                    rows.push(vec![
+                        tool.name.clone(),
+                        versions.to_string(),
+                        tool.kind.clone(),
+                        format!("{models} {}", if models == 1 { "model" } else { "models" }),
+                    ]);
+                    opens.push(Some(tool));
+                }
+            }
+            groups.push((heading.to_owned(), rows));
+        }
+        self.jailbreak_tools = opens;
+        self.jailbreak.note = "no jailbreak is known for these".into();
         self.jailbreak.set(groups);
     }
 
-    pub(super) fn set_install(&mut self, versions: Vec<Vec<String>>) {
+    pub(super) fn show_software(&mut self) {
         let fixed = [
             [
-                "Apple driver",
+                "Apple Driver",
                 "latest",
                 "USB driver and device service only",
             ],
@@ -217,9 +238,15 @@ impl App {
             .iter()
             .map(|[name, version, about]| [name, version, "-", about].map(str::to_owned).to_vec())
             .collect();
-        self.install.set(vec![
-            ("Current".into(), rows),
-            ("Older versions of iTunes".into(), versions),
+        let installed = self.installed.iter().map(|program| {
+            [&program.name, &program.version, "-", "press x to remove"]
+                .map(str::to_owned)
+                .to_vec()
+        });
+        self.software.set(vec![
+            ("Installed".into(), installed.collect()),
+            ("Available".into(), rows),
+            ("Older versions of iTunes".into(), self.itunes.clone()),
         ]);
     }
 }

@@ -1,6 +1,6 @@
 //! Slow work, in threads that report back with a [`Message`].
 
-use std::thread;
+use std::{thread, time::Duration};
 
 use appled::{
     icloud::RemoteDevice,
@@ -17,7 +17,11 @@ use crate::{
     cli::{auth, icloud},
     devices::{POLL_INTERVAL, Watcher},
     filter::Filter,
+    software::remove,
+    update,
 };
+
+const RELEASES_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 impl App {
     pub(super) fn spawn(&self, work: impl FnOnce(&Client) -> Message + Send + 'static) {
@@ -45,20 +49,7 @@ impl App {
 
     pub(super) fn load_icloud(&mut self) {
         self.icloud.note = "contacting Apple...".into();
-        self.spawn(|_| {
-            let load = || -> Result<Vec<(u32, RemoteDevice)>> {
-                let profiles = icloud::profiles()?;
-                let mut all = Vec::new();
-                for profile in icloud::choose(&profiles, &["all".to_owned()])? {
-                    let devices = icloud::open(&profiles, &profile)?
-                        .devices(false, false)
-                        .map_err(|err| format!("{}: {err}", auth::describe(&profile)))?;
-                    all.extend(devices.into_iter().map(|device| (profile.number, device)));
-                }
-                Ok(all)
-            };
-            Message::Icloud(load().map_err(|err| err.to_string()))
-        });
+        self.spawn(|_| load_icloud());
     }
 
     pub(super) fn play_sound(&mut self, profile: u32, device: RemoteDevice) {
@@ -76,6 +67,23 @@ impl App {
                 Ok(()) => "sound requested".into(),
                 Err(err) => format!("error: {err}"),
             })
+        });
+    }
+
+    pub(super) fn sign_out(&mut self, profile: u32) {
+        self.icloud.note = "signing out...".into();
+        self.icloud.set(Vec::new());
+        self.icloud_devices.clear();
+        let sender = self.sender.clone();
+        self.spawn(move |_| {
+            let result = icloud::profiles().and_then(|all| auth::sign_out(&all, profile));
+            // Fails only when the interface is already closed.
+            let _ = sender.send(Message::Log(match result {
+                Ok(true) => format!("signed out of account {profile}"),
+                Ok(false) => format!("removed account {profile}; Apple did not confirm it"),
+                Err(err) => format!("error: {err}"),
+            }));
+            load_icloud()
         });
     }
 
@@ -106,23 +114,29 @@ impl App {
     }
 
     pub(super) fn load_releases(&self) {
-        self.spawn(|client| {
-            Message::Releases(
-                client
-                    .releases()
-                    .map(|days| {
-                        days.into_iter()
-                            .flat_map(|day| {
-                                let date = day.date;
-                                day.releases
-                                    .into_iter()
-                                    .map(move |release| (date.clone(), release))
-                            })
-                            .collect()
-                    })
-                    .map_err(|err| err.to_string()),
-            )
+        self.spawn(load_releases);
+    }
+
+    /// Loads the releases now and then, to notice new ones.
+    pub(super) fn watch_releases(&self) {
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            while sender.send(load_releases(&Client::new())).is_ok() {
+                thread::sleep(RELEASES_INTERVAL);
+            }
         });
+    }
+
+    pub(super) fn update_appled(&self) {
+        self.spawn(|_| match update::auto() {
+            Ok(Some(version)) => Message::Updated(version.to_string()),
+            Ok(None) => Message::Nothing,
+            Err(err) => Message::Log(format!("warning: no automatic update: {err}")),
+        });
+    }
+
+    pub(super) fn load_installed(&self) {
+        self.spawn(|_| Message::Installed(remove::installed().map_err(|err| err.to_string())));
     }
 
     pub(super) fn load_itunes(&self) {
@@ -143,4 +157,37 @@ impl App {
             )
         });
     }
+}
+
+fn load_releases(client: &Client) -> Message {
+    Message::Releases(
+        client
+            .releases()
+            .map(|days| {
+                days.into_iter()
+                    .flat_map(|day| {
+                        let date = day.date;
+                        day.releases
+                            .into_iter()
+                            .map(move |release| (date.clone(), release))
+                    })
+                    .collect()
+            })
+            .map_err(|err| err.to_string()),
+    )
+}
+
+fn load_icloud() -> Message {
+    let load = || -> Result<Vec<(u32, RemoteDevice)>> {
+        let profiles = icloud::profiles()?;
+        let mut all = Vec::new();
+        for profile in icloud::choose(&profiles, &["all".to_owned()])? {
+            let devices = icloud::open(&profiles, &profile)?
+                .devices(false, false)
+                .map_err(|err| format!("{}: {err}", auth::describe(&profile)))?;
+            all.extend(devices.into_iter().map(|device| (profile.number, device)));
+        }
+        Ok(all)
+    };
+    Message::Icloud(load().map_err(|err| err.to_string()))
 }
