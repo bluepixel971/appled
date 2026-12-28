@@ -1,19 +1,52 @@
 import type { Metadata, Viewport } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
+import Link from "next/link";
 import type { ReactNode } from "react";
+import { REPO } from "../lib/site";
 import "./globals.css";
 
+const sans = Geist({ subsets: ["latin"], variable: "--font-sans" });
+const mono = Geist_Mono({ subsets: ["latin"], variable: "--font-mono" });
+
 export const metadata: Metadata = {
-  title: "appled: every Apple device, from your terminal",
+  title: { default: "appled: the command line for Apple devices", template: "%s | appled" },
   description:
-    "A free command-line app for Windows, macOS and Linux. Detect Apple devices live, look up every software update, and manage iCloud devices.",
+    "Find Apple devices on USB and Wi-Fi, look up every software update and manage iCloud devices. Free, for Windows, macOS and Linux.",
 };
 
-export const viewport: Viewport = { themeColor: "#030a06", colorScheme: "dark" };
+export const viewport: Viewport = {
+  colorScheme: "light dark",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
+    { media: "(prefers-color-scheme: dark)", color: "#0e1114" },
+  ],
+};
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en">
-      <body>{children}</body>
+    <html lang="en" className={`${sans.variable} ${mono.variable}`}>
+      <body>
+        <header className="bar wrap">
+          <Link className="logo" href="/">
+            appled
+          </Link>
+          <nav aria-label="Main">
+            <Link href="/docs">Docs</Link>
+            <a href={`${REPO}/releases`}>Releases</a>
+            <a href={REPO}>GitHub</a>
+          </nav>
+        </header>
+        {children}
+        <footer className="foot wrap">
+          <p>
+            Not affiliated with Apple. Update data from <a href="https://ipsw.me">ipsw.me</a>.
+          </p>
+          <p>
+            <Link href="/docs">Docs</Link>
+            <a href={REPO}>Source code</a>
+          </p>
+        </footer>
+      </body>
     </html>
   );
 }

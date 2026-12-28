@@ -1,87 +1,82 @@
-import { Demo } from "../components/demo";
+import type { ReactNode } from "react";
+import Link from "next/link";
 import { Install } from "../components/install";
+import { Terminal } from "../components/terminal";
 
-const REPO = "https://github.com/bluepixel971/appled";
+function Feature({ title, text, children }: { title: string; text: string; children: ReactNode }) {
+  return (
+    <div className="feature">
+      <div>
+        <h3>{title}</h3>
+        <p>{text}</p>
+      </div>
+      <pre className="shell">{children}</pre>
+    </div>
+  );
+}
 
-const COMMANDS: [string, string][] = [
-  ["appled", "Open the full-screen interface"],
-  ["appled scan --only iphone,appletv", "Watch devices on USB and Wi-Fi"],
-  ['appled updates "iPhone 16" --signed', "List updates Apple still lets you install"],
-  ["appled identify A2483", "Name a device from the number printed on it"],
-  ["appled releases --only ipados", "See what Apple released lately"],
-  ["appled install driver", "Get only the Windows driver, without iTunes"],
-  ["appled icloud auth login", "Sign in; repeat for more accounts"],
-  ['appled icloud sound "My iPhone"', "Find a device by ear"],
-];
+const Command = ({ children }: { children: ReactNode }) => (
+  <>
+    <span className="prompt">$</span> <b>{children}</b>
+    {"\n"}
+  </>
+);
 
 export default function Page() {
   return (
-    <>
-      <header className="bar">
-        <a className="logo" href="#top">
-          <span aria-hidden="true">&gt;_</span> appled
-        </a>
-        <nav aria-label="Main">
-          <a href="#install">Install</a>
-          <a href="#commands">Commands</a>
-          <a href={REPO}>GitHub</a>
-        </nav>
-      </header>
-
-      <main id="top">
-        <section className="hero">
-          <h1>Every Apple device, from your terminal.</h1>
+    <main>
+      <section className="hero wrap">
+        <h1>The command line for Apple devices</h1>
+        <div className="hero-side">
           <p>
-            Plug in an iPhone and appled names it. It spots the Apple TV and HomePod on your Wi-Fi
-            too, looks up every software update, and works on Windows, macOS and Linux.
+            See what is plugged in or on your Wi-Fi, look up any software update, and reach your
+            iCloud devices. On Windows, macOS and Linux.
           </p>
-          <Demo />
-        </section>
+          <p className="actions">
+            <a className="button" href="#install">
+              Install appled
+            </a>
+            <Link href="/docs">Read the docs</Link>
+          </p>
+        </div>
+        <Terminal />
+      </section>
 
-        <section id="install">
+      <section className="features wrap">
+        <Feature
+          title="Devices show up as you plug them in"
+          text="Leave a scan running while you work. It names each device and its system, over USB and Wi-Fi, even in recovery mode."
+        >
+          <Command>appled scan --only iphone,ipad</Command>
+          <span className="good">+ connected</span>
+          {"     Work iPad (iPad Air) on USB\n"}
+          <span className="bad">- disconnected</span>
+          {"  Alex's iPhone (iPhone 16) on USB"}
+        </Feature>
+        <Feature
+          title="The Windows driver, without iTunes"
+          text="Windows needs Apple's driver to talk to an iPhone. appled takes just that part from Apple's installer, and checks Apple's signature before it runs."
+        >
+          <Command>appled install driver</Command>
+          {"[##############################] 100%  202 / 202 MB\nExtracting the driver...\n"}
+          {"Installed Apple's device driver"}
+        </Feature>
+        <Feature
+          title="Ready for your scripts"
+          text="Add --json to any list and pass it on. Exit codes tell you whether it worked."
+        >
+          <Command>{"appled updates A2483 --signed --json \\\n    | jq -r '.ipsw[0].version'"}</Command>
+          {"27.3.1"}
+        </Feature>
+      </section>
+
+      <section id="install" className="get">
+        <div className="wrap">
           <h2>Install</h2>
-          <p>One file, free and open to read. Paste this and it starts.</p>
+          <p>One file with nothing else to set up. It updates itself with appled update.</p>
           <Install />
-        </section>
-
-        <section id="commands">
-          <h2>Commands</h2>
-          <p>
-            Everything in the interface also works as a command. Add <code>--json</code> to use the
-            result in a script.
-          </p>
-          <dl className="commands">
-            {COMMANDS.map(([command, about]) => (
-              <div key={command}>
-                <dt>
-                  <code>{command}</code>
-                </dt>
-                <dd>{about}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
-
-        <section id="privacy">
-          <h2>Your Apple Account</h2>
-          <p>
-            appled signs in to Apple directly. Your password is never saved, and never sent: Apple
-            only receives proof that you know it. The sign-in is kept in a file on your computer
-            until you disconnect.
-          </p>
-          <p>
-            Apple offers no official way for apps to do this. appled talks to iCloud the way
-            icloud.com does, so Apple can change or block it at any time.
-          </p>
-        </section>
-      </main>
-
-      <footer>
-        <p>
-          Not affiliated with Apple. Update data comes from <a href="https://ipsw.me">ipsw.me</a>.
-        </p>
-        <a href={REPO}>Source on GitHub</a>
-      </footer>
-    </>
+        </div>
+      </section>
+    </main>
   );
 }
