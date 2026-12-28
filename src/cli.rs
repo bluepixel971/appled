@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use appled::ipsw::{Client, Device, Firmware, FirmwareKind, is_model_number};
+use appled::ipsw::{Client, Device, Firmware, FirmwareKind, ReleaseDay, is_model_number};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -17,6 +17,7 @@ mod auth;
 mod filter;
 mod icloud;
 mod install;
+mod mcp;
 mod scan;
 mod tui;
 
@@ -91,6 +92,8 @@ enum Command {
         #[command(flatten)]
         filter: Filter,
     },
+    /// Let AI apps such as Claude look up devices and updates, as an MCP server
+    Mcp,
     /// Update appled itself to the latest version
     Update {
         /// Only report whether a new version is available
@@ -140,6 +143,7 @@ impl Cli {
                 signed,
             } => updates(&client, device.trim(), kind, signed, json),
             Command::Releases { days, filter } => releases(&client, days, &filter, json),
+            Command::Mcp => mcp::run(&client),
             Command::Update { check } => update(check, json),
             Command::Info => info(json),
         }
@@ -165,14 +169,18 @@ fn devices(client: &Client, search: Option<&str>, filter: &Filter, json: bool) -
 }
 
 fn identify(client: &Client, model_number: &str, json: bool) -> Result<()> {
-    if !is_model_number(model_number) {
-        return Err(format!("{model_number:?} is not an \"A\" number such as A2483").into());
-    }
-    let device = find_device(client, model_number)?;
+    let device = identified(client, model_number)?;
     if json {
         return print_json(&device);
     }
     print_table(["IDENTIFIER", "NAME"], [[device.identifier, device.name]])
+}
+
+fn identified(client: &Client, model_number: &str) -> Result<Device> {
+    if !is_model_number(model_number) {
+        return Err(format!("{model_number:?} is not an \"A\" number such as A2483").into());
+    }
+    find_device(client, model_number)
 }
 
 fn updates(client: &Client, query: &str, kind: Kind, signed: bool, json: bool) -> Result<()> {
@@ -187,21 +195,7 @@ fn updates(client: &Client, query: &str, kind: Kind, signed: bool, json: bool) -
     }
 
     let device = find_device(client, query)?;
-    let fetch = |wanted: bool, kind| -> appled::ipsw::Result<Option<Vec<Firmware>>> {
-        if !wanted {
-            return Ok(None);
-        }
-        let mut firmwares = client.firmwares(&device.identifier, kind)?.firmwares;
-        firmwares.retain(|firmware| firmware.signed || !signed);
-        Ok(Some(firmwares))
-    };
-    let (ipsw, ota) = thread::scope(|scope| {
-        let ota = scope.spawn(|| fetch(kind != Kind::Ipsw, FirmwareKind::Ota));
-        let ipsw = fetch(kind != Kind::Ota, FirmwareKind::Ipsw);
-        (ipsw, ota.join().expect("the OTA request panicked"))
-    });
-    let (ipsw, ota) = (ipsw?, ota?);
-
+    let (ipsw, ota) = fetch_updates(client, &device, kind, signed)?;
     if json {
         return print_json(&Output {
             device: &device,
@@ -231,14 +225,33 @@ fn updates(client: &Client, query: &str, kind: Kind, signed: bool, json: bool) -
     Ok(())
 }
 
+type Updates = Option<Vec<Firmware>>;
+
+/// The restore images and over-the-air updates, each only if `kind` includes them
+fn fetch_updates(
+    client: &Client,
+    device: &Device,
+    kind: Kind,
+    signed: bool,
+) -> Result<(Updates, Updates)> {
+    let fetch = |wanted: bool, kind| -> appled::ipsw::Result<Option<Vec<Firmware>>> {
+        if !wanted {
+            return Ok(None);
+        }
+        let mut firmwares = client.firmwares(&device.identifier, kind)?.firmwares;
+        firmwares.retain(|firmware| firmware.signed || !signed);
+        Ok(Some(firmwares))
+    };
+    let (ipsw, ota) = thread::scope(|scope| {
+        let ota = scope.spawn(|| fetch(kind != Kind::Ipsw, FirmwareKind::Ota));
+        let ipsw = fetch(kind != Kind::Ota, FirmwareKind::Ipsw);
+        (ipsw, ota.join().expect("the OTA request panicked"))
+    });
+    Ok((ipsw?, ota?))
+}
+
 fn releases(client: &Client, days: usize, filter: &Filter, json: bool) -> Result<()> {
-    let mut release_days = client.releases()?;
-    for day in &mut release_days {
-        day.releases
-            .retain(|release| filter.allows_systems(&release.systems));
-    }
-    release_days.retain(|day| !day.releases.is_empty());
-    release_days.truncate(days);
+    let release_days = fetch_releases(client, days, filter)?;
     if json {
         return print_json(&release_days);
     }
@@ -255,6 +268,17 @@ fn releases(client: &Client, days: usize, filter: &Filter, json: bool) -> Result
                 .map(move |r| [date.clone(), r.label(), r.count.to_string()])
         }),
     )
+}
+
+fn fetch_releases(client: &Client, days: usize, filter: &Filter) -> Result<Vec<ReleaseDay>> {
+    let mut release_days = client.releases()?;
+    for day in &mut release_days {
+        day.releases
+            .retain(|release| filter.allows_systems(&release.systems));
+    }
+    release_days.retain(|day| !day.releases.is_empty());
+    release_days.truncate(days);
+    Ok(release_days)
 }
 
 fn update(check: bool, json: bool) -> Result<()> {

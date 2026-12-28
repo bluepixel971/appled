@@ -34,6 +34,17 @@ const OTHER_MODELS: [(&str, &str); 2] = [
     ("AppleTV14,1", "Apple TV 4K (3rd generation)"),
 ];
 
+/// The devices present, and warnings about what could not be searched
+pub fn find(client: &Client, listen: Duration) -> (Vec<Found>, Vec<String>) {
+    let mut scanner = Scanner::new();
+    // Starts what takes time in the background.
+    scanner.poll();
+    thread::sleep(listen);
+    let scan = scanner.poll();
+    let warnings = scan.warnings.iter().map(ToString::to_string).collect();
+    (Names::new(client).resolve(scan.devices), warnings)
+}
+
 pub fn once(client: &Client, listen: Duration, filter: &Filter, json: bool) -> Result<()> {
     if !json {
         eprintln!(
@@ -41,15 +52,10 @@ pub fn once(client: &Client, listen: Duration, filter: &Filter, json: bool) -> R
             listen.as_secs()
         );
     }
-    let mut scanner = Scanner::new();
-    // Starts what takes time in the background.
-    scanner.poll();
-    thread::sleep(listen);
-    let scan = scanner.poll();
-    for warning in &scan.warnings {
+    let (mut found, warnings) = find(client, listen);
+    for warning in warnings {
         eprintln!("warning: {warning}");
     }
-    let mut found = Names::new(client).resolve(scan.devices);
     let total = found.len();
     found.retain(|found| found.passes(filter));
     let hidden = total - found.len();

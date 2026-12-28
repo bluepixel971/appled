@@ -7,7 +7,7 @@ The command line for Apple devices, on Windows, macOS and Linux.
 - **Reach your iCloud devices**: battery, location, play a sound, show a message, lost mode
 - **Install Apple's Windows driver** without iTunes, or pick an iTunes version
 
-[Website](https://bluepixel971.github.io/appled/) · [Docs](https://bluepixel971.github.io/appled/docs) · [Releases](https://github.com/bluepixel971/appled/releases)
+[Website](https://bluepixel971.github.io/appled/) · [Docs](https://bluepixel971.github.io/appled/docs) · [MCP](https://bluepixel971.github.io/appled/mcp) · [Releases](https://github.com/bluepixel971/appled/releases)
 
 ```console
 $ appled scan --once
@@ -62,6 +62,7 @@ Run `appled` on its own for the full-screen interface, or use the commands:
 | `appled icloud auth register` | Open Apple's page to create an account |
 | `appled icloud devices` | List your iCloud devices |
 | `appled icloud sound "My iPhone"` | Play a sound on a device |
+| `appled mcp` | Let AI apps such as Claude [use appled](https://bluepixel971.github.io/appled/mcp) (0.1.1 or later) |
 
 `--only` filters by device (`iphone`, `appletv`, `homepod`...) or system (`ios`, `tvos`...). `--json` gives output for scripts. Every command has `--help`, and the [docs](https://bluepixel971.github.io/appled/docs) list all options.
 

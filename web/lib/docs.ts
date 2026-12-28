@@ -206,6 +206,17 @@ export const SECTIONS: Section[] = [
     ],
   },
   {
+    id: "ai",
+    title: "Use it with AI apps",
+    entries: [
+      {
+        usage: "appled mcp",
+        about:
+          "Run as an MCP server for Claude and other AI apps, which start it themselves. The MCP page explains how to connect it. Needs appled 0.1.1 or later.",
+      },
+    ],
+  },
+  {
     id: "keep-up",
     title: "Update appled",
     entries: [

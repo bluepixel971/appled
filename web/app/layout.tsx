@@ -31,7 +31,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
             appled
           </Link>
           <nav aria-label="Main">
+            <Link href="/blog">Blog</Link>
             <Link href="/docs">Docs</Link>
+            <Link href="/mcp">MCP</Link>
             <Link href="/jailbreak">Jailbreak</Link>
             <a href={`${REPO}/releases`}>Releases</a>
             <a href={REPO}>GitHub</a>
