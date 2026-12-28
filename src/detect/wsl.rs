@@ -3,8 +3,9 @@
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader},
-    path::PathBuf,
+    io::{self, BufRead, BufReader},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -31,6 +32,21 @@ pub fn helper() -> Option<PathBuf> {
         .chain(env::split_paths(&path))
         .map(|folder| folder.join(PROGRAM))
         .find(|file| file.is_file())
+        .inspect(|file| {
+            // Without it, starting the program fails, and says why.
+            let _ = allow_to_run(file);
+        })
+}
+
+/// Windows leaves out this permission when it writes to a Linux folder, as it does
+/// when the Windows version updates itself.
+fn allow_to_run(file: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(file)?.permissions();
+    if permissions.mode() & 0o100 == 0 {
+        permissions.set_mode(permissions.mode() | 0o755);
+        fs::set_permissions(file, permissions)?;
+    }
+    Ok(())
 }
 
 pub struct Bridge {
@@ -84,5 +100,19 @@ impl Drop for Bridge {
         // It may already have ended.
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_the_permission_to_run() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mode = || fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        allow_to_run(file.path()).unwrap();
+        assert_eq!(mode(), 0o755);
     }
 }
