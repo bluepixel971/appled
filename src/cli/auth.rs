@@ -13,13 +13,18 @@ use crate::platform;
 
 const CODE_ATTEMPTS: usize = 3;
 const REGISTER_PAGE: &str = "https://account.apple.com/account";
+const SANDBOX_PAGE: &str = "https://appstoreconnect.apple.com/access/users/sandbox";
 
 #[derive(Subcommand)]
 pub enum Command {
     /// Sign in with an Apple Account; repeat to add more accounts
     Login,
-    /// Create an Apple Account on Apple's website
-    Register,
+    /// Create an Apple Account on Apple's website, then sign in here
+    Register {
+        /// Create a test account for app development instead
+        #[arg(long)]
+        sandbox: bool,
+    },
     /// Check with Apple whether the profiles are still signed in
     Status,
     /// List the signed-in accounts
@@ -41,7 +46,7 @@ pub fn run(command: Command, profiles: &Profiles, selected: &[String], json: boo
     if !selected.is_empty()
         && matches!(
             command,
-            Command::Login | Command::Register | Command::Profiles | Command::Use { .. }
+            Command::Login | Command::Register { .. } | Command::Profiles | Command::Use { .. }
         )
     {
         return Err("--profile does not apply to this command".into());
@@ -54,7 +59,7 @@ pub fn run(command: Command, profiles: &Profiles, selected: &[String], json: boo
     };
     match command {
         Command::Login => login(profiles),
-        Command::Register => register(),
+        Command::Register { sandbox } => register(profiles, sandbox),
         Command::Status => check(profiles, or_all, json),
         Command::Profiles => list(&profiles.list()?, json),
         Command::Use { chosen } => {
@@ -147,14 +152,27 @@ fn choose_phone(two_factor: &TwoFactor) -> Result<usize> {
     }
 }
 
-fn register() -> Result<()> {
-    println!("Apple only creates accounts on its own website: {REGISTER_PAGE}");
-    match platform::open_url(REGISTER_PAGE) {
-        Ok(()) => println!("Opening it in your browser."),
-        Err(_) => println!("Open this address in your browser."),
+/// Apple only creates accounts on its website, so this covers the way there and back.
+fn register(profiles: &Profiles, sandbox: bool) -> Result<()> {
+    let page = if sandbox {
+        println!(
+            "Sandbox accounts are Apple's test accounts for in-app purchases. They need a\n\
+             developer membership, and sign in on test devices rather than to iCloud."
+        );
+        SANDBOX_PAGE
+    } else {
+        println!("Apple creates accounts on its own website, to check your email and phone.");
+        REGISTER_PAGE
+    };
+    match platform::open_url(page) {
+        Ok(()) => println!("Opening {page}"),
+        Err(_) => println!("Open this page in your browser: {page}"),
     }
-    println!("When you are done, run `appled icloud auth login`.");
-    Ok(())
+    if sandbox || !io::stdin().is_terminal() {
+        return Ok(());
+    }
+    prompt("\nPress Enter when your account is ready, to sign in here (Ctrl+C to stop): ")?;
+    login(profiles)
 }
 
 /// Renews each sign-in. That is also the only sure way to tell whether Apple
