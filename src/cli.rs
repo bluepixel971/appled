@@ -94,6 +94,9 @@ enum Command {
     },
     /// Let AI apps such as Claude look up devices and updates, as an MCP server
     Mcp,
+    /// Print the devices as lines of JSON, for the Linux version of appled in WSL
+    #[command(hide = true)]
+    DetectStream,
     /// Update appled itself to the latest version
     Update {
         /// Only report whether a new version is available
@@ -144,6 +147,7 @@ impl Cli {
             } => updates(&client, device.trim(), kind, signed, json),
             Command::Releases { days, filter } => releases(&client, days, &filter, json),
             Command::Mcp => mcp::run(&client),
+            Command::DetectStream => scan::stream(),
             Command::Update { check } => update(check, json),
             Command::Info => info(json),
         }

@@ -12,6 +12,8 @@ mod bonjour;
 mod portable;
 mod usb;
 mod usbmux;
+#[cfg(target_os = "linux")]
+pub mod wsl;
 
 #[cfg(windows)]
 use std::{
@@ -21,16 +23,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Connection {
     Usb,
     Wifi,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Normal,
@@ -40,7 +42,7 @@ pub enum Mode {
     Dfu,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Detected {
     pub connection: Connection,
     pub mode: Mode,
@@ -56,7 +58,7 @@ pub struct Detected {
     pub addresses: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chip {
     pub cpid: u32,
     pub bdid: u32,
@@ -86,7 +88,7 @@ impl Detected {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Scan {
     pub devices: Vec<Detected>,
     /// Sources that could not be used; the others still contributed.
@@ -96,6 +98,9 @@ pub struct Scan {
 /// Keeps looking for devices. Network devices announce themselves over time, so
 /// the first [`poll`](Self::poll)s may not report all of them yet.
 pub struct Scanner {
+    /// Set in WSL, where it replaces everything else
+    #[cfg(target_os = "linux")]
+    bridge: Option<Result<wsl::Bridge, String>>,
     #[cfg(windows)]
     versions: Versions,
     mux: usbmux::Monitor,
@@ -111,6 +116,8 @@ impl Default for Scanner {
 impl Scanner {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            bridge: wsl::is_wsl().then(wsl::Bridge::start),
             #[cfg(windows)]
             versions: Versions::default(),
             mux: usbmux::Monitor::default(),
@@ -118,8 +125,28 @@ impl Scanner {
         }
     }
 
+    /// Whether it has begun to look, which takes a moment in WSL.
+    pub fn started(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(Ok(bridge)) = &self.bridge {
+            return bridge.latest().is_some();
+        }
+        true
+    }
+
     /// The devices present right now.
     pub fn poll(&mut self) -> Scan {
+        #[cfg(target_os = "linux")]
+        match &self.bridge {
+            Some(Ok(bridge)) => return bridge.latest().unwrap_or_default(),
+            Some(Err(problem)) => {
+                return Scan {
+                    devices: Vec::new(),
+                    warnings: vec![problem.clone()],
+                };
+            }
+            None => {}
+        }
         let mut scan = Scan::default();
         #[cfg_attr(not(windows), expect(unused_mut))]
         let mut usb = usb::devices().unwrap_or_else(|err| {

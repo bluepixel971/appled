@@ -2,6 +2,7 @@
 //! channel, so the screen always reacts to keys.
 
 use std::{
+    cmp::Reverse,
     collections::VecDeque,
     io,
     sync::mpsc::{self, Receiver, Sender},
@@ -10,8 +11,11 @@ use std::{
 };
 
 use appled::{
+    detect::Connection,
+    family::Family,
     icloud::RemoteDevice,
     ipsw::{Client, Device, Firmware, FirmwareKind, Release},
+    jailbreak::{self, Chips, Tool},
 };
 use ratatui::{
     DefaultTerminal, Frame,
@@ -27,6 +31,7 @@ use super::{
     filter::{Filter, Kind},
     group_by_build, icloud, install, printable, scan,
 };
+use crate::platform;
 use install::Product;
 
 const FRAME: Duration = Duration::from_millis(80);
@@ -37,7 +42,11 @@ const GREEN: Color = Color::Rgb(0, 255, 102);
 const DIM: Color = Color::Rgb(0, 120, 56);
 const RED: Color = Color::Rgb(255, 72, 88);
 const AMBER: Color = Color::Rgb(255, 190, 60);
+const TEXT: Color = Color::Rgb(186, 232, 204);
 const BACK: Color = Color::Rgb(3, 10, 6);
+const SELECTED: Color = Color::Rgb(0, 60, 28);
+
+const SIDEBAR: u16 = 20;
 
 const BANNER: [&str; 5] = [
     r"    _   ___ ___ _    ___ ___  ",
@@ -53,20 +62,22 @@ enum Tab {
     Icloud,
     Updates,
     Releases,
+    Jailbreak,
     Install,
 }
 
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 6] = [
     (Tab::Scan, "SCAN"),
     (Tab::Icloud, "ICLOUD"),
     (Tab::Updates, "UPDATES"),
     (Tab::Releases, "RELEASES"),
+    (Tab::Jailbreak, "JAILBREAK"),
     (Tab::Install, "INSTALL"),
 ];
 
-/// What the filter key goes through
+/// The categories at the left
 const FILTERS: [(&str, Option<Kind>); 9] = [
-    ("everything", None),
+    ("All", None),
     ("iPhone", Some(Kind::IPhone)),
     ("iPad", Some(Kind::IPad)),
     ("Mac", Some(Kind::Mac)),
@@ -82,16 +93,22 @@ enum Message {
     Scan(Vec<scan::Found>, Vec<String>),
     Icloud(std::result::Result<Vec<(u32, RemoteDevice)>, String>),
     Catalog(std::result::Result<Vec<Device>, String>),
-    Firmwares(Device, std::result::Result<Vec<[String; 6]>, String>),
+    Firmwares(Device, std::result::Result<Vec<Group>, String>),
     Releases(std::result::Result<Vec<(String, Release)>, String>),
     Itunes(std::result::Result<Vec<Vec<String>>, String>),
     Log(String),
 }
 
+/// Rows under a heading
+type Group = (String, Vec<Vec<String>>);
+
 /// A table that can be scrolled, and what to say while it is empty
 struct List {
     header: Vec<&'static str>,
     rows: Vec<Vec<String>>,
+    /// The headings, each with the index of the first row below it
+    headings: Vec<(usize, String)>,
+    /// Counts only `rows`, not the headings
     state: TableState,
     note: String,
 }
@@ -101,17 +118,26 @@ impl List {
         Self {
             header: header.to_vec(),
             rows: Vec::new(),
+            headings: Vec::new(),
             state: TableState::default(),
             note: note.to_owned(),
         }
     }
 
-    fn set(&mut self, rows: Vec<Vec<String>>) {
-        // Names come from devices and networks.
-        self.rows = rows
-            .into_iter()
-            .map(|row| row.iter().map(|cell| printable(cell)).collect())
-            .collect();
+    fn set(&mut self, groups: Vec<Group>) {
+        self.rows.clear();
+        self.headings.clear();
+        for (heading, rows) in groups {
+            if rows.is_empty() {
+                continue;
+            }
+            self.headings.push((self.rows.len(), heading));
+            // Names come from devices and networks.
+            self.rows.extend(
+                rows.iter()
+                    .map(|row| row.iter().map(|cell| printable(cell)).collect()),
+            );
+        }
         let last = self.rows.len().checked_sub(1);
         self.state
             .select(last.map(|last| self.state.selected().unwrap_or(0).min(last)));
@@ -159,6 +185,11 @@ struct App {
 
     releases: List,
     all_releases: Vec<(String, Release)>,
+
+    jailbreak: List,
+    /// What Enter opens for each row of `jailbreak`
+    jailbreak_tools: Vec<Option<&'static Tool>>,
+
     install: List,
 }
 
@@ -185,9 +216,12 @@ impl App {
             sender,
             log: VecDeque::new(),
             filter: 0,
-            scan: List::new(&scan::HEADER, "listening on USB and Wi-Fi..."),
+            scan: List::new(
+                &scan::HEADER[1..],
+                "Listening on USB and Wi-Fi...\nPlug in a device and unlock it.",
+            ),
             found: Vec::new(),
-            icloud: List::new(&["#", "NAME", "MODEL", "STATUS", "BATTERY", "LOCATION"], ""),
+            icloud: List::new(&icloud::HEADER, ""),
             icloud_devices: Vec::new(),
             confirm_sound: None,
             catalog: Vec::new(),
@@ -196,11 +230,17 @@ impl App {
             searching: false,
             device: None,
             firmwares: List::new(&BUILD_HEADER, ""),
-            releases: List::new(&["DATE", "RELEASE", "FILES"], "loading releases..."),
+            releases: List::new(
+                &["SYSTEM", "VERSION", "BUILD", "TYPE", "FILES"],
+                "loading releases...",
+            ),
             all_releases: Vec::new(),
+            jailbreak: List::new(&["DEVICE", "VERSION", "TOOL", "GOOD TO KNOW"], ""),
+            jailbreak_tools: Vec::new(),
             install: List::new(&["SOFTWARE", "VERSION", "RELEASED", "ABOUT"], ""),
         };
         app.set_install(Vec::new());
+        app.show_jailbreak();
         app.log("system online".into());
         app
     }
@@ -293,11 +333,11 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => return Next::Quit,
-            KeyCode::Char(digit @ '1'..='5') => {
+            KeyCode::Char(digit @ '1'..='6') => {
                 self.tab = TABS[digit as usize - '1' as usize].0;
             }
-            KeyCode::Tab | KeyCode::Right => self.turn(1),
-            KeyCode::BackTab | KeyCode::Left => self.turn(TABS.len() - 1),
+            KeyCode::Tab => self.turn(1),
+            KeyCode::BackTab => self.turn(TABS.len() - 1),
             KeyCode::Down | KeyCode::Char('j') => self.list().step(1),
             KeyCode::Up | KeyCode::Char('k') => self.list().step(-1),
             KeyCode::PageDown => self.list().step(10),
@@ -310,8 +350,8 @@ impl App {
                 self.searching = true;
             }
             KeyCode::Char('r') => self.reload(),
-            KeyCode::Char('f') => self.change_filter(1),
-            KeyCode::Char('F') => self.change_filter(FILTERS.len() - 1),
+            KeyCode::Right | KeyCode::Char('f') => self.change_filter(1),
+            KeyCode::Left | KeyCode::Char('F') => self.change_filter(FILTERS.len() - 1),
             KeyCode::Char('a') if self.tab == Tab::Icloud => return Next::Leave(Outside::Login),
             KeyCode::Char('s') if self.tab == Tab::Icloud => {
                 self.confirm_sound = self
@@ -361,6 +401,14 @@ impl App {
                     self.load_firmwares(device);
                 }
             }
+            Tab::Jailbreak => {
+                if let Some(tool) = self.jailbreak_tools[index] {
+                    self.log(match platform::open_url(tool.site) {
+                        Ok(()) => format!("opening {}", tool.site),
+                        Err(_) => format!("open this in your browser: {}", tool.site),
+                    });
+                }
+            }
             Tab::Install => {
                 let (product, version) = match index {
                     0 => (Product::Driver, None),
@@ -382,9 +430,48 @@ impl App {
         }
     }
 
+    /// Whether the open tab shows the categories
+    fn has_categories(&self) -> bool {
+        match self.tab {
+            Tab::Scan | Tab::Icloud | Tab::Releases => true,
+            Tab::Updates => self.device.is_none(),
+            Tab::Jailbreak | Tab::Install => false,
+        }
+    }
+
+    /// How much a category has on the open tab
+    fn count(&self, filter: &Filter) -> usize {
+        match self.tab {
+            Tab::Scan => self.found.iter().filter(|f| f.passes(filter)).count(),
+            Tab::Icloud => self
+                .icloud_devices
+                .iter()
+                .filter(|(_, device)| filter.allows_identifier(device.identifier.as_deref()))
+                .count(),
+            Tab::Releases => self
+                .all_releases
+                .iter()
+                .filter(|(_, release)| filter.allows_systems(&release.systems))
+                .count(),
+            _ => self
+                .catalog
+                .iter()
+                .filter(|device| {
+                    filter.allows_identifier(Some(&device.identifier))
+                        && super::matches_search(device, &self.search)
+                })
+                .count(),
+        }
+    }
+
     fn change_filter(&mut self, by: usize) {
+        if !self.has_categories() {
+            return;
+        }
         self.filter = (self.filter + by) % FILTERS.len();
-        self.device = None;
+        for list in [&mut self.models, &mut self.releases] {
+            list.state = TableState::default();
+        }
         self.show_found();
         self.show_icloud();
         self.filter_models();
@@ -397,8 +484,17 @@ impl App {
     }
 
     fn show_found(&mut self) {
-        let rows = self.shown_found().map(|found| found.row().into()).collect();
-        self.scan.set(rows);
+        let on = |connection| {
+            self.shown_found()
+                .filter(|found| found.device.connection == connection)
+                .map(|found| found.row()[1..].to_vec())
+                .collect()
+        };
+        let groups = vec![
+            ("USB".into(), on(Connection::Usb)),
+            ("Wi-Fi".into(), on(Connection::Wifi)),
+        ];
+        self.scan.set(groups);
     }
 
     fn shown_icloud(&self) -> impl Iterator<Item = &(u32, RemoteDevice)> {
@@ -409,26 +505,21 @@ impl App {
     }
 
     fn show_icloud(&mut self) {
-        let rows = self
-            .shown_icloud()
-            .map(|(profile, device)| {
-                let mut row = vec![profile.to_string()];
-                row.extend(icloud::row(device));
-                row
-            })
-            .collect();
-        self.icloud.set(rows);
+        let groups = grouped(self.shown_icloud().map(|(profile, device)| {
+            let heading = format!("Account {profile}");
+            (heading, icloud::row(device).to_vec())
+        }));
+        self.icloud.set(groups);
     }
 
     fn show_releases(&mut self) {
         let filter = self.filter();
-        let rows = self
+        let shown = self
             .all_releases
             .iter()
-            .filter(|(_, release)| filter.allows_systems(&release.systems))
-            .map(|(date, release)| vec![date.clone(), release.label(), release.count.to_string()])
-            .collect();
-        self.releases.set(rows);
+            .filter(|(_, release)| filter.allows_systems(&release.systems));
+        let groups = grouped(shown.map(|(date, release)| (date.clone(), release_row(release))));
+        self.releases.set(groups);
     }
 
     fn turn(&mut self, by: usize) {
@@ -443,6 +534,7 @@ impl App {
             Tab::Updates if self.device.is_some() => &mut self.firmwares,
             Tab::Updates => &mut self.models,
             Tab::Releases => &mut self.releases,
+            Tab::Jailbreak => &mut self.jailbreak,
             Tab::Install => &mut self.install,
         }
     }
@@ -450,7 +542,7 @@ impl App {
     fn reload(&mut self) {
         match self.tab {
             // Always live
-            Tab::Scan => return,
+            Tab::Scan | Tab::Jailbreak => return,
             Tab::Icloud => self.load_icloud(),
             Tab::Updates => match self.device.clone() {
                 Some(device) => self.load_firmwares(device),
@@ -473,6 +565,9 @@ impl App {
         match message {
             Message::Scan(found, log) => {
                 self.found = found;
+                self.found
+                    .sort_by_key(|found| found.device.connection != Connection::Usb);
+                self.show_jailbreak();
                 self.show_found();
                 for line in log {
                     self.log(line);
@@ -497,10 +592,9 @@ impl App {
             // Another device may have been chosen in the meantime.
             Message::Firmwares(device, result) if self.device.as_ref() == Some(&device) => {
                 match result {
-                    Ok(rows) => {
+                    Ok(groups) => {
                         self.firmwares.note = "no updates".into();
-                        self.firmwares
-                            .set(rows.into_iter().map(Vec::from).collect());
+                        self.firmwares.set(groups);
                     }
                     Err(err) => self.firmwares.note = err,
                 }
@@ -509,6 +603,18 @@ impl App {
             Message::Releases(Ok(releases)) => {
                 self.releases.note = "ipsw.me lists no such releases".into();
                 self.all_releases = releases;
+                self.all_releases.sort_by_cached_key(|(date, release)| {
+                    let [system, version, _, kind, _] = release_columns(release);
+                    let place = SYSTEMS.iter().position(|name| system.starts_with(name));
+                    let place = place.unwrap_or(SYSTEMS.len());
+                    let version = version_key(&version);
+                    (
+                        Reverse(date.clone()),
+                        kind == "OTA",
+                        place,
+                        Reverse(version),
+                    )
+                });
                 self.show_releases();
             }
             Message::Releases(Err(err)) => self.releases.note = err,
@@ -520,20 +626,86 @@ impl App {
 
     fn filter_models(&mut self) {
         let filter = self.filter();
-        let rows = self
+        let mut shown: Vec<&Device> = self
             .catalog
             .iter()
-            .rev()
             .filter(|device| {
                 filter.allows_identifier(Some(&device.identifier))
                     && super::matches_search(device, &self.search)
             })
-            .map(|device| vec![device.name.clone(), device.identifier.clone()])
             .collect();
-        self.models.set(rows);
+        shown
+            .sort_by_cached_key(|device| (line(device).0, Reverse(generation(&device.identifier))));
+        let groups = grouped(shown.into_iter().map(|device| {
+            let row = vec![device.name.clone(), device.identifier.clone()];
+            (line(device).1.to_owned(), row)
+        }));
+        self.models.set(groups);
         if !self.catalog.is_empty() {
             self.models.note = "no match".into();
         }
+    }
+
+    fn show_jailbreak(&mut self) {
+        let mut tools = Vec::new();
+        let mut present = Vec::new();
+        for found in &self.found {
+            let Some(chips) = found.device.identifier.as_deref().and_then(Chips::of) else {
+                continue;
+            };
+            let [_, name, model, os, ..] = found.row();
+            let device = if model == "-" { name } else { model };
+            let Some(version) = &found.device.os_version else {
+                present.push(
+                    [&device, "-", "unknown", "unlock it to read the version"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                );
+                tools.push(None);
+                continue;
+            };
+            let supported = chips.tools(version);
+            if supported.is_empty() {
+                present.push(
+                    [&device, &os, "none", "not supported by these tools"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                );
+                tools.push(None);
+            }
+            for tool in supported {
+                present.push(
+                    [&device, &os, tool.name, tool.about]
+                        .map(str::to_owned)
+                        .to_vec(),
+                );
+                tools.push(Some(tool));
+            }
+        }
+        let table = jailbreak::SUPPORT.iter().map(|support| {
+            tools.push(Some(support.tool));
+            let version = match support.to {
+                Some(to) => format!("{} to {to}", support.from),
+                None => format!("{} and later", support.from),
+            };
+            let row = vec![
+                support.chips.devices().to_owned(),
+                version,
+                support.tool.name.to_owned(),
+                support.tool.about.to_owned(),
+            ];
+            (format!("Chip {}", support.chips.name()), row)
+        });
+        let mut groups = vec![("Your devices".to_owned(), present)];
+        groups.extend(grouped(table));
+        let newer = [Chips::Newer.devices(), "any", "none", "no tool exists yet"];
+        groups.push((
+            format!("Chip {}", Chips::Newer.name()),
+            vec![newer.map(str::to_owned).to_vec()],
+        ));
+        tools.push(None);
+        self.jailbreak_tools = tools;
+        self.jailbreak.set(groups);
     }
 
     fn set_install(&mut self, versions: Vec<Vec<String>>) {
@@ -551,12 +723,14 @@ impl App {
             ["iCloud", "store", "iCloud for Windows"],
             ["iTunes", "latest", "from apple.com"],
         ];
-        let mut rows: Vec<Vec<String>> = fixed
+        let rows: Vec<Vec<String>> = fixed
             .iter()
             .map(|[name, version, about]| [name, version, "-", about].map(str::to_owned).to_vec())
             .collect();
-        rows.extend(versions);
-        self.install.set(rows);
+        self.install.set(vec![
+            ("Current".into(), rows),
+            ("Older versions of iTunes".into(), versions),
+        ]);
     }
 
     // Work in the background
@@ -631,7 +805,7 @@ impl App {
         self.device = Some(device.clone());
         self.spawn(move |client| {
             let load = |kind| client.firmwares(&device.identifier, kind);
-            let rows = load(FirmwareKind::Ipsw)
+            let groups = load(FirmwareKind::Ipsw)
                 .and_then(|ipsw| {
                     // Apple Watch has no restore images.
                     if ipsw.firmwares.is_empty() {
@@ -640,9 +814,9 @@ impl App {
                         Ok(ipsw)
                     }
                 })
-                .map(|list| rows(&list.firmwares))
+                .map(|list| by_major_version(&device, &list.firmwares))
                 .map_err(|err| err.to_string());
-            Message::Firmwares(device, rows)
+            Message::Firmwares(device, groups)
         });
     }
 
@@ -689,7 +863,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        frame.render_widget(Block::new().style(Style::new().bg(BACK).fg(GREEN)), area);
+        frame.render_widget(Block::new().style(Style::new().bg(BACK).fg(TEXT)), area);
         let time = self.start.elapsed();
         if time < INTRO {
             draw_intro(frame, area, time);
@@ -702,7 +876,7 @@ impl App {
         } else {
             0
         };
-        let log = if area.height >= 16 { 6 } else { 0 };
+        let log = if area.height >= 16 { 5 } else { 0 };
         let [top, tabs, content, bottom, help] = Layout::vertical([
             Constraint::Length(banner),
             Constraint::Length(1),
@@ -712,9 +886,18 @@ impl App {
         ])
         .areas(area);
 
-        frame.render_widget(Paragraph::new(BANNER.map(Line::from).to_vec()), top);
+        let banner = Paragraph::new(BANNER.map(Line::from).to_vec());
+        frame.render_widget(banner.style(Style::new().fg(GREEN)), top);
         self.draw_tabs(frame, tabs, time);
-        self.draw_list(frame, content);
+        if self.has_categories() && content.width >= 4 * SIDEBAR {
+            let [left, right] =
+                Layout::horizontal([Constraint::Length(SIDEBAR), Constraint::Min(0)])
+                    .areas(content);
+            self.draw_categories(frame, left);
+            self.draw_list(frame, right);
+        } else {
+            self.draw_list(frame, content);
+        }
         self.draw_log(frame, bottom);
         self.draw_help(frame, help);
     }
@@ -739,13 +922,33 @@ impl App {
             format!(" {blink} LIVE {} device(s)", self.found.len()),
             Style::new().fg(AMBER),
         ));
-        if self.filter > 0 {
-            spans.push(Span::styled(
-                format!("  only {}", FILTERS[self.filter].0),
-                Style::new().fg(GREEN).add_modifier(Modifier::BOLD),
-            ));
-        }
         frame.render_widget(Line::from(spans), area);
+    }
+
+    fn draw_categories(&self, frame: &mut Frame, area: Rect) {
+        let width = usize::from(area.width.saturating_sub(4));
+        let lines: Vec<Line> = FILTERS
+            .iter()
+            .enumerate()
+            .map(|(index, (name, kind))| {
+                let count = self.count(&Filter {
+                    only: kind.iter().copied().collect(),
+                });
+                let gap = width.saturating_sub(name.len());
+                let style = if index == self.filter {
+                    Style::new()
+                        .bg(SELECTED)
+                        .fg(GREEN)
+                        .add_modifier(Modifier::BOLD)
+                } else if count == 0 {
+                    Style::new().fg(DIM)
+                } else {
+                    Style::new()
+                };
+                Line::styled(format!(" {name}{count:>gap$} "), style)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines).block(panel("show")), area);
     }
 
     fn draw_list(&mut self, frame: &mut Frame, area: Rect) {
@@ -753,15 +956,24 @@ impl App {
             (Tab::Scan, _) => "devices in range".to_owned(),
             (Tab::Icloud, _) => "find my".to_owned(),
             (Tab::Updates, Some(device)) => format!("{} / {}", device.name, device.identifier),
+            (Tab::Updates, None) if !self.searching && self.search.is_empty() => {
+                "choose a device".to_owned()
+            }
             (Tab::Updates, None) => {
                 let cursor = if self.searching { "_" } else { "" };
                 format!("search: {}{cursor}", self.search)
             }
             (Tab::Releases, _) => "latest releases".to_owned(),
+            (Tab::Jailbreak, _) => "jailbreak support, 28 december 2026".to_owned(),
             (Tab::Install, _) => "apple software for windows".to_owned(),
         };
+        let title = if self.filter > 0 && self.has_categories() {
+            format!("{title} / {}", FILTERS[self.filter].0)
+        } else {
+            title
+        };
         let list = self.list();
-        let block = panel(&format!("{title} [{}]", list.rows.len()));
+        let block = panel(&title);
         if list.rows.is_empty() {
             let note = Paragraph::new(format!("\n  {}", list.note.replace('\n', "\n  ")));
             frame.render_widget(note.block(block), area);
@@ -774,25 +986,46 @@ impl App {
                 Constraint::Length(u16::try_from(width).unwrap_or(u16::MAX))
             })
             .collect();
-        let rows = list.rows.iter().map(|row| {
-            Row::new(row.iter().map(|cell| {
-                Cell::from(cell.as_str()).style(match cell.as_str() {
-                    "no" | "offline" | "recovery" | "DFU" => Style::new().fg(RED),
-                    "-" => Style::new().fg(DIM),
-                    _ => Style::new(),
-                })
-            }))
-        });
+        let columns = u16::try_from(list.header.len()).unwrap_or(1);
+        let selected = list.state.selected().unwrap_or(0);
+        let mut rows = Vec::new();
+        // The table also counts the headings.
+        let mut state = list.state;
+        for (index, (start, heading)) in list.headings.iter().enumerate() {
+            let end = list
+                .headings
+                .get(index + 1)
+                .map_or(list.rows.len(), |next| next.0);
+            let at = rows.len();
+            let text = Line::from(vec![
+                Span::styled(
+                    heading.as_str(),
+                    Style::new().fg(GREEN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", end - start), Style::new().fg(DIM)),
+            ]);
+            let cell = Cell::from(text).column_span(columns);
+            rows.push(Row::new([cell]).top_margin(u16::from(index > 0)));
+            rows.extend(list.rows[*start..end].iter().map(|row| to_row(row)));
+            if (*start..end).contains(&selected) {
+                state.select(Some(at + 1 + selected - start));
+                if selected == *start {
+                    // Scrolling up to the first row also shows its heading.
+                    *state.offset_mut() = state.offset().min(at);
+                }
+            }
+        }
         let table = Table::new(rows, widths)
             .header(
                 Row::new(list.header.clone())
                     .style(Style::new().fg(DIM).add_modifier(Modifier::BOLD)),
             )
             .column_spacing(2)
-            .row_highlight_style(Style::new().bg(Color::Rgb(0, 60, 28)))
+            .row_highlight_style(Style::new().bg(SELECTED))
             .highlight_symbol("> ")
             .block(block);
-        frame.render_stateful_widget(table, area, &mut list.state);
+        frame.render_stateful_widget(table, area, &mut state);
+        *list.state.offset_mut() = state.offset();
     }
 
     fn draw_log(&self, frame: &mut Frame, area: Rect) {
@@ -833,9 +1066,15 @@ impl App {
             Tab::Updates if self.device.is_some() => "[esc] back  [r] reload",
             Tab::Updates => "[/] search  [enter] show updates",
             Tab::Releases => "[r] reload",
+            Tab::Jailbreak => "[enter] open the tool's website",
             Tab::Install => "[enter] install",
         };
-        let text = format!(" {keys}  [f] filter  [1-5] switch  [up/down] move  [q] quit");
+        let categories = if self.has_categories() {
+            "  [←→] category"
+        } else {
+            ""
+        };
+        let text = format!(" {keys}{categories}  [↑↓] move  [1-6] tab  [q] quit");
         frame.render_widget(Line::styled(text, Style::new().fg(DIM)), area);
     }
 }
@@ -846,8 +1085,113 @@ enum Next {
     Leave(Outside),
 }
 
-fn rows(firmwares: &[Firmware]) -> Vec<[String; 6]> {
-    group_by_build(firmwares).iter().map(Build::row).collect()
+/// The order of systems within a day
+const SYSTEMS: [&str; 7] = [
+    "iOS", "iPadOS", "macOS", "watchOS", "tvOS", "audioOS", "visionOS",
+];
+
+fn to_row(row: &[String]) -> Row<'_> {
+    Row::new(row.iter().map(|cell| {
+        Cell::from(cell.as_str()).style(match cell.as_str() {
+            "no" | "none" | "offline" | "recovery" | "DFU" => Style::new().fg(RED),
+            "-" => Style::new().fg(DIM),
+            _ => Style::new(),
+        })
+    }))
+}
+
+/// Puts neighbours with the same heading together.
+fn grouped(rows: impl Iterator<Item = (String, Vec<String>)>) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (heading, row) in rows {
+        match groups.last_mut() {
+            Some((last, rows)) if *last == heading => rows.push(row),
+            _ => groups.push((heading, vec![row])),
+        }
+    }
+    groups
+}
+
+/// The product line of a device, with its place in the list
+fn line(device: &Device) -> (usize, &'static str) {
+    const LINES: [(Family, &str, &str); 22] = [
+        (Family::IPhone, "", "iPhone"),
+        (Family::IPad, "iPad Pro", "iPad Pro"),
+        (Family::IPad, "iPad Air", "iPad Air"),
+        (Family::IPad, "iPad mini", "iPad mini"),
+        (Family::IPad, "", "iPad"),
+        (Family::Mac, "MacBook Pro", "MacBook Pro"),
+        (Family::Mac, "MacBook Air", "MacBook Air"),
+        (Family::Mac, "MacBook", "MacBook"),
+        (Family::Mac, "iMac", "iMac"),
+        (Family::Mac, "Mac mini", "Mac mini"),
+        (Family::Mac, "Mac Studio", "Mac Studio"),
+        (Family::Mac, "Mac Pro", "Mac Pro"),
+        (Family::Mac, "", "Other Macs"),
+        (Family::Watch, "", "Apple Watch"),
+        (Family::AppleTv, "", "Apple TV"),
+        (Family::HomePod, "", "HomePod"),
+        (Family::HomeView, "", "HomeView"),
+        (Family::Vision, "", "Vision Pro"),
+        (Family::IPod, "", "iPod touch"),
+        (Family::AirPort, "", "AirPort"),
+        (Family::Bridge, "", "T2 chip in Intel Macs"),
+        // Never matches; keeps the rest at the end.
+        (Family::Bridge, "\0", "Other"),
+    ];
+    let family = Family::of(&device.identifier);
+    let place = LINES
+        .iter()
+        .position(|(of, start, _)| family == Some(*of) && device.name.starts_with(start))
+        .unwrap_or(LINES.len() - 1);
+    (place, LINES[place].2)
+}
+
+/// Orders the models of a line by age: `Mac16,1` is newer than `MacBookPro18,3`.
+fn generation(identifier: &str) -> (bool, u32, Reverse<u32>) {
+    let digits = identifier.find(|c: char| c.is_ascii_digit());
+    let (name, number) = identifier.split_at(digits.unwrap_or(identifier.len()));
+    let (major, minor) = number.split_once(',').unwrap_or((number, ""));
+    let number = |text: &str| text.parse().unwrap_or(0);
+    (name == "Mac", number(major), Reverse(number(minor)))
+}
+
+fn version_key(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+/// System, version, build, type and number of files
+fn release_columns(release: &Release) -> [String; 5] {
+    let label = release.label();
+    let (label, kind) = match label.strip_suffix(" OTA") {
+        Some(label) => (label, "OTA"),
+        None => (label.as_str(), "full"),
+    };
+    let build = release.build().unwrap_or("-");
+    let name = label.split(" (").next().unwrap_or(label);
+    let (system, version) = name.rsplit_once(' ').unwrap_or((name, "-"));
+    [system, version, build, kind, &release.count.to_string()].map(str::to_owned)
+}
+
+fn release_row(release: &Release) -> Vec<String> {
+    release_columns(release).to_vec()
+}
+
+fn by_major_version(device: &Device, firmwares: &[Firmware]) -> Vec<Group> {
+    let family = Family::of(&device.identifier);
+    grouped(group_by_build(firmwares).iter().map(|build| {
+        let row = Build::row(build);
+        let os = family.and_then(|family| family.os_at(&row[0]));
+        let major = row[0].split(['.', ' ']).next().unwrap_or_default();
+        let heading = match os {
+            Some(os) => format!("{os} {major}"),
+            None => format!("Version {major}"),
+        };
+        (heading, row.to_vec())
+    }))
 }
 
 fn panel(title: &str) -> Block<'static> {
@@ -959,9 +1303,32 @@ mod tests {
         let mut app = app();
         press(&mut app, KeyCode::Char('f'));
         assert_eq!(app.models.rows, [["Model iPhone14,2", "iPhone14,2"]]);
-        assert!(screen(&mut app, 100, 30).contains("only iPhone"));
+        assert!(screen(&mut app, 100, 30).contains("/ iPhone"));
         press(&mut app, KeyCode::Char('F'));
         assert_eq!(app.models.rows.len(), 2);
+    }
+
+    #[test]
+    fn lists_are_grouped() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('3'));
+        let headings: Vec<_> = app.models.headings.iter().map(|h| h.1.as_str()).collect();
+        assert_eq!(headings, ["iPhone", "iPad"]);
+        // Arrows change the category here, but not on a tab without categories.
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.filter, 1);
+        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.filter, 1);
+        assert!(screen(&mut app, 120, 40).contains("Dopamine"));
+        assert_eq!(app.jailbreak.rows.len(), app.jailbreak_tools.len());
+    }
+
+    #[test]
+    fn orders_models_by_age() {
+        assert!(generation("Mac16,1") > generation("MacBookPro18,3"));
+        assert!(generation("iPhone18,1") > generation("iPhone9,1"));
+        assert!(generation("iPhone18,1") > generation("iPhone18,2"));
     }
 
     #[test]
@@ -972,7 +1339,7 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec(),
         ])));
-        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('6'));
         press(&mut app, KeyCode::End);
         let next = press(&mut app, KeyCode::Enter);
         assert!(matches!(

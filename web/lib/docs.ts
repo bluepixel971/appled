@@ -24,11 +24,11 @@ export const SECTIONS: Section[] = [
     table: {
       head: ["Key", "Action"],
       rows: [
-        ["1 to 5, Tab, ← →", "Switch between Scan, iCloud, Updates, Releases and Install"],
+        ["1 to 6, Tab", "Switch between Scan, iCloud, Updates, Releases, Jailbreak and Install"],
+        ["← →", "Choose a category, such as iPhone or Mac"],
         ["↑ ↓", "Move through the list"],
         ["Enter", "Open or install what is selected"],
         ["/", "Search the device models (Updates)"],
-        ["f, F", "Next or previous device filter"],
         ["s, a", "Play a sound, add an account (iCloud)"],
         ["r", "Reload"],
         ["Esc, q", "Go back, quit"],
@@ -246,7 +246,7 @@ export const SECTIONS: Section[] = [
         ],
         [
           "No USB devices in WSL",
-          "WSL has no access to USB. Use the Windows version of appled.",
+          "WSL has no access to USB. Put appled.exe, the Windows version, next to appled or in your PATH, and appled uses it to find devices (0.1.1 or later).",
         ],
         [
           "Apple TV or HomePod is missing",

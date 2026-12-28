@@ -20,6 +20,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CATALOG_RETRY: Duration = Duration::from_secs(30);
 /// Devices found this soon after the start were there all along.
 const SETTLE: Duration = Duration::from_secs(4);
+const START_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HEADER: [&str; 6] = [
     "CONNECTION",
     "NAME",
@@ -39,6 +40,10 @@ pub fn find(client: &Client, listen: Duration) -> (Vec<Found>, Vec<String>) {
     let mut scanner = Scanner::new();
     // Starts what takes time in the background.
     scanner.poll();
+    let start = Instant::now();
+    while !scanner.started() && start.elapsed() < START_TIMEOUT {
+        thread::sleep(Duration::from_millis(50));
+    }
     thread::sleep(listen);
     let scan = scanner.poll();
     let warnings = scan.warnings.iter().map(ToString::to_string).collect();
@@ -73,6 +78,15 @@ pub fn once(client: &Client, listen: Duration, filter: &Filter, json: bool) -> R
         return Ok(());
     }
     print_table(HEADER, found.iter().map(Found::row))
+}
+
+/// Reports what is present until nobody reads it anymore.
+pub fn stream() -> Result<()> {
+    let mut scanner = Scanner::new();
+    loop {
+        writeln!(io::stdout(), "{}", serde_json::to_string(&scanner.poll())?)?;
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// Keeps a table of the present devices at the bottom of the terminal, and logs
@@ -119,6 +133,9 @@ impl<'a> Watcher<'a> {
 
     /// The present devices, and what to log about changes since the last call.
     pub fn poll(&mut self) -> (Vec<Found>, Vec<String>) {
+        if !self.scanner.started() {
+            self.start = Instant::now();
+        }
         let scan = self.scanner.poll();
         let mut found = self.names.resolve(scan.devices);
         found.retain(|found| found.passes(&self.filter));

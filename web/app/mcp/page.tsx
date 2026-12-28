@@ -123,9 +123,8 @@ export default function Mcp() {
           <h2>Solve problems</h2>
           <p>
             If the app says that the server failed to start, check the path, and that{" "}
-            <code>appled --version</code> says 0.1.1 or later. If USB devices are missing in WSL, use
-            the Windows version of appled: WSL cannot reach USB, but it can start{" "}
-            <code>appled.exe</code>.
+            <code>appled --version</code> says 0.1.1 or later. In WSL, which
+            cannot reach USB, also put the Windows version, <code>appled.exe</code>, next to appled.
           </p>
           <p>
             For the commands themselves, see the <Link href="/docs">docs</Link>.
