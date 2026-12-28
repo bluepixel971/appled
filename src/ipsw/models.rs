@@ -1,5 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::family::Os;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub name: String,
@@ -105,6 +107,29 @@ pub struct Release {
     /// E.g. `iOS`, `iOS OTA`, `macOS`
     #[serde(rename = "type")]
     pub kind: String,
+    /// What it is really for, since `kind` says `iOS OTA` for several systems.
+    /// Empty for software such as iTunes.
+    #[serde(skip_deserializing)]
+    pub systems: Vec<Os>,
+}
+
+impl Release {
+    /// The build number in the name
+    pub fn build(&self) -> Option<&str> {
+        self.name.rsplit_once('(')?.1.strip_suffix(')')
+    }
+
+    /// The name with the right systems and without the dummy version prefix.
+    pub fn label(&self) -> String {
+        let name = self.name.replacen(" 9.9.", " ", 1);
+        match name.strip_prefix("iOS OTA ") {
+            Some(rest) if !self.systems.is_empty() => {
+                let systems: Vec<String> = self.systems.iter().map(Os::to_string).collect();
+                format!("{} {rest} OTA", systems.join("/"))
+            }
+            _ => name,
+        }
+    }
 }
 
 /// A version of iTunes for Windows

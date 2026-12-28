@@ -7,12 +7,13 @@ use std::{
 
 use appled::{
     detect::{Connection, Detected, Mode, Scanner},
+    family::{Family, Os},
     ipsw::{Client, Device},
 };
 use ratatui::crossterm::{cursor, queue, terminal};
 use serde::Serialize;
 
-use super::{Result, format_table, print_json, print_table, printable};
+use super::{Result, filter::Filter, format_table, print_json, print_table, printable};
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// How soon to try loading the model names again after a failure
@@ -33,7 +34,7 @@ const OTHER_MODELS: [(&str, &str); 2] = [
     ("AppleTV14,1", "Apple TV 4K (3rd generation)"),
 ];
 
-pub fn once(client: &Client, listen: Duration, json: bool) -> Result<()> {
+pub fn once(client: &Client, listen: Duration, filter: &Filter, json: bool) -> Result<()> {
     if !json {
         eprintln!(
             "Looking for Apple devices on USB and Wi-Fi ({} s)...",
@@ -48,9 +49,18 @@ pub fn once(client: &Client, listen: Duration, json: bool) -> Result<()> {
     for warning in &scan.warnings {
         eprintln!("warning: {warning}");
     }
-    let found = Names::new(client).resolve(scan.devices);
+    let mut found = Names::new(client).resolve(scan.devices);
+    let total = found.len();
+    found.retain(|found| found.passes(filter));
+    let hidden = total - found.len();
     if json {
         return print_json(&found);
+    }
+    if hidden > 0 {
+        eprintln!("{hidden} other device(s) hidden by --only");
+    }
+    if found.is_empty() && hidden > 0 {
+        return Ok(());
     }
     if found.is_empty() {
         println!("No Apple devices found. Unlock the device, and check the cable or Wi-Fi.");
@@ -61,13 +71,13 @@ pub fn once(client: &Client, listen: Duration, json: bool) -> Result<()> {
 
 /// Keeps a table of the present devices at the bottom of the terminal, and logs
 /// what changes above it. Runs until interrupted.
-pub fn live(client: &Client) -> Result<()> {
-    let mut watcher = Watcher::new(client);
+pub fn live(client: &Client, filter: &Filter) -> Result<()> {
+    let mut watcher = Watcher::new(client, filter.clone());
     let mut screen = Screen::default();
     loop {
         let (found, log) = watcher.poll();
         let mut table = if found.is_empty() {
-            vec!["No Apple devices yet. Plug one in and unlock it.".to_owned()]
+            vec!["No matching devices yet. Plug one in and unlock it.".to_owned()]
         } else {
             format_table(HEADER, found.iter().map(Found::row))
         };
@@ -80,6 +90,7 @@ pub fn live(client: &Client) -> Result<()> {
 
 /// Follows which devices come and go.
 pub struct Watcher<'a> {
+    filter: Filter,
     start: Instant,
     scanner: Scanner,
     names: Names<'a>,
@@ -88,8 +99,10 @@ pub struct Watcher<'a> {
 }
 
 impl<'a> Watcher<'a> {
-    pub fn new(client: &'a Client) -> Self {
+    /// Devices that do not pass the filter are neither returned nor logged.
+    pub fn new(client: &'a Client, filter: Filter) -> Self {
         Self {
+            filter,
             start: Instant::now(),
             scanner: Scanner::new(),
             names: Names::new(client),
@@ -101,7 +114,8 @@ impl<'a> Watcher<'a> {
     /// The present devices, and what to log about changes since the last call.
     pub fn poll(&mut self) -> (Vec<Found>, Vec<String>) {
         let scan = self.scanner.poll();
-        let found = self.names.resolve(scan.devices);
+        let mut found = self.names.resolve(scan.devices);
+        found.retain(|found| found.passes(&self.filter));
         let mut log = Vec::new();
         for warning in scan.warnings {
             if self.warned.insert(warning.clone()) {
@@ -165,16 +179,20 @@ pub struct Found {
     #[serde(flatten)]
     pub device: Detected,
     model: Option<String>,
+    family: Option<Family>,
+    os: Option<Os>,
 }
 
 impl Found {
     pub fn row(&self) -> [String; 6] {
         let device = &self.device;
         let or_dash = |value: Option<&String>| value.map_or("-", String::as_str).to_owned();
-        let os = match (&device.os_version, &device.build) {
-            (Some(version), Some(build)) => Some(format!("{version} ({build})")),
-            (version, _) => version.clone(),
-        };
+        let os = device.os_version.as_ref().map(|version| {
+            let name = self.os.map_or_else(String::new, |os| format!("{os} "));
+            let build = device.build.as_ref();
+            let build = build.map_or_else(String::new, |build| format!(" ({build})"));
+            format!("{name}{version}{build}")
+        });
         let mode = match device.mode {
             Mode::Normal => "normal",
             Mode::Recovery => "recovery",
@@ -188,6 +206,10 @@ impl Found {
             mode.to_owned(),
             or_dash(device.serial.as_ref().or(device.addresses.first())),
         ]
+    }
+
+    pub fn passes(&self, filter: &Filter) -> bool {
+        filter.allows_device(self.family, self.os)
     }
 
     fn label(&self) -> String {
@@ -264,6 +286,21 @@ impl<'a> Names<'a> {
                 .find(|(identifier, _)| Some(*identifier) == device.identifier.as_deref())?;
             Some((*name).to_owned())
         });
-        Found { device, model }
+        // Without a model, the USB name still tells an old iPod from an iPhone.
+        let kind = device.identifier.as_deref().or(match device.connection {
+            Connection::Usb => device.name.as_deref(),
+            Connection::Wifi => None,
+        });
+        let family = kind.and_then(Family::of);
+        let os = family.and_then(|family| match &device.os_version {
+            Some(version) => family.os_at(version),
+            None => family.os(),
+        });
+        Found {
+            device,
+            model,
+            family,
+            os,
+        }
     }
 }

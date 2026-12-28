@@ -11,8 +11,10 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::{platform, update};
+use filter::Filter;
 
 mod auth;
+mod filter;
 mod icloud;
 mod install;
 mod scan;
@@ -45,6 +47,8 @@ enum Command {
         /// With --once, how long to listen for devices on the network
         #[arg(long, value_name = "SECONDS", default_value_t = 4)]
         time: u64,
+        #[command(flatten)]
+        filter: Filter,
     },
     /// List and manage the devices of your iCloud account
     Icloud {
@@ -60,6 +64,8 @@ enum Command {
     Devices {
         /// Part of a name or identifier, e.g. "iphone 13"
         search: Option<String>,
+        #[command(flatten)]
+        filter: Filter,
     },
     /// Find out which device you have from the "A" number printed on it
     Identify {
@@ -82,6 +88,8 @@ enum Command {
         /// Number of release days to show
         #[arg(long, default_value_t = 10)]
         days: usize,
+        #[command(flatten)]
+        filter: Filter,
     },
     /// Update appled itself to the latest version
     Update {
@@ -113,31 +121,34 @@ impl Cli {
             return Ok(Self::command().print_help()?);
         };
         match command {
-            Command::Scan { once, time } => {
+            Command::Scan { once, time, filter } => {
                 if once || json || !io::stdout().is_terminal() {
-                    scan::once(&client, Duration::from_secs(time), json)
+                    scan::once(&client, Duration::from_secs(time), &filter, json)
                 } else {
-                    scan::live(&client)
+                    scan::live(&client, &filter)
                 }
             }
             Command::Icloud { profile, command } => icloud::run(command, &profile, json),
             Command::Install(options) => install::run(&client, options, json),
-            Command::Devices { search } => devices(&client, search.as_deref(), json),
+            Command::Devices { search, filter } => {
+                devices(&client, search.as_deref(), &filter, json)
+            }
             Command::Identify { model_number } => identify(&client, model_number.trim(), json),
             Command::Updates {
                 device,
                 kind,
                 signed,
             } => updates(&client, device.trim(), kind, signed, json),
-            Command::Releases { days } => releases(&client, days, json),
+            Command::Releases { days, filter } => releases(&client, days, &filter, json),
             Command::Update { check } => update(check, json),
             Command::Info => info(json),
         }
     }
 }
 
-fn devices(client: &Client, search: Option<&str>, json: bool) -> Result<()> {
+fn devices(client: &Client, search: Option<&str>, filter: &Filter, json: bool) -> Result<()> {
     let mut devices = client.devices()?;
+    devices.retain(|device| filter.allows_identifier(Some(&device.identifier)));
     if let Some(search) = search {
         devices.retain(|device| matches_search(device, search));
         if devices.is_empty() {
@@ -220,21 +231,28 @@ fn updates(client: &Client, query: &str, kind: Kind, signed: bool, json: bool) -
     Ok(())
 }
 
-fn releases(client: &Client, days: usize, json: bool) -> Result<()> {
+fn releases(client: &Client, days: usize, filter: &Filter, json: bool) -> Result<()> {
     let mut release_days = client.releases()?;
+    for day in &mut release_days {
+        day.releases
+            .retain(|release| filter.allows_systems(&release.systems));
+    }
+    release_days.retain(|day| !day.releases.is_empty());
     release_days.truncate(days);
     if json {
         return print_json(&release_days);
+    }
+    if release_days.is_empty() {
+        println!("ipsw.me lists no such releases.");
+        return Ok(());
     }
     print_table(
         ["DATE", "RELEASE", "FILES"],
         release_days.into_iter().flat_map(|day| {
             let date = day.date;
-            day.releases.into_iter().map(move |r| {
-                // OTA versions carry a dummy prefix; see Firmware::display_version.
-                let name = r.name.replacen(" 9.9.", " ", 1);
-                [date.clone(), name, r.count.to_string()]
-            })
+            day.releases
+                .into_iter()
+                .map(move |r| [date.clone(), r.label(), r.count.to_string()])
         }),
     )
 }

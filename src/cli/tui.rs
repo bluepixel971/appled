@@ -11,7 +11,7 @@ use std::{
 
 use appled::{
     icloud::RemoteDevice,
-    ipsw::{Client, Device, Firmware, FirmwareKind},
+    ipsw::{Client, Device, Firmware, FirmwareKind, Release},
 };
 use ratatui::{
     DefaultTerminal, Frame,
@@ -22,7 +22,11 @@ use ratatui::{
     widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState},
 };
 
-use super::{BUILD_HEADER, Build, Result, auth, group_by_build, icloud, install, printable, scan};
+use super::{
+    BUILD_HEADER, Build, Result, auth,
+    filter::{Filter, Kind},
+    group_by_build, icloud, install, printable, scan,
+};
 use install::Product;
 
 const FRAME: Duration = Duration::from_millis(80);
@@ -60,13 +64,26 @@ const TABS: [(Tab, &str); 5] = [
     (Tab::Install, "INSTALL"),
 ];
 
+/// What the filter key goes through
+const FILTERS: [(&str, Option<Kind>); 9] = [
+    ("everything", None),
+    ("iPhone", Some(Kind::IPhone)),
+    ("iPad", Some(Kind::IPad)),
+    ("Mac", Some(Kind::Mac)),
+    ("Apple TV", Some(Kind::AppleTv)),
+    ("HomePod", Some(Kind::HomePod)),
+    ("Watch", Some(Kind::Watch)),
+    ("Vision Pro", Some(Kind::Vision)),
+    ("iPod", Some(Kind::IPod)),
+];
+
 /// Results from the threads
 enum Message {
     Scan(Vec<scan::Found>, Vec<String>),
     Icloud(std::result::Result<Vec<(u32, RemoteDevice)>, String>),
     Catalog(std::result::Result<Vec<Device>, String>),
     Firmwares(Device, std::result::Result<Vec<[String; 6]>, String>),
-    Releases(std::result::Result<Vec<Vec<String>>, String>),
+    Releases(std::result::Result<Vec<(String, Release)>, String>),
     Itunes(std::result::Result<Vec<Vec<String>>, String>),
     Log(String),
 }
@@ -120,8 +137,11 @@ struct App {
     tab: Tab,
     sender: Sender<Message>,
     log: VecDeque<(Duration, String)>,
+    /// Index in `FILTERS`
+    filter: usize,
 
     scan: List,
+    /// All devices; the lists only show what passes the filter
     found: Vec<scan::Found>,
 
     icloud: List,
@@ -138,6 +158,7 @@ struct App {
     firmwares: List,
 
     releases: List,
+    all_releases: Vec<(String, Release)>,
     install: List,
 }
 
@@ -163,6 +184,7 @@ impl App {
             tab: Tab::Scan,
             sender,
             log: VecDeque::new(),
+            filter: 0,
             scan: List::new(&scan::HEADER, "listening on USB and Wi-Fi..."),
             found: Vec::new(),
             icloud: List::new(&["#", "NAME", "MODEL", "STATUS", "BATTERY", "LOCATION"], ""),
@@ -175,6 +197,7 @@ impl App {
             device: None,
             firmwares: List::new(&BUILD_HEADER, ""),
             releases: List::new(&["DATE", "RELEASE", "FILES"], "loading releases..."),
+            all_releases: Vec::new(),
             install: List::new(&["SOFTWARE", "VERSION", "RELEASED", "ABOUT"], ""),
         };
         app.set_install(Vec::new());
@@ -287,13 +310,15 @@ impl App {
                 self.searching = true;
             }
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char('f') => self.change_filter(1),
+            KeyCode::Char('F') => self.change_filter(FILTERS.len() - 1),
             KeyCode::Char('a') if self.tab == Tab::Icloud => return Next::Leave(Outside::Login),
             KeyCode::Char('s') if self.tab == Tab::Icloud => {
                 self.confirm_sound = self
                     .icloud
                     .state
                     .selected()
-                    .and_then(|index| self.icloud_devices.get(index))
+                    .and_then(|index| self.shown_icloud().nth(index))
                     .cloned();
             }
             KeyCode::Enter => return self.enter(),
@@ -309,8 +334,8 @@ impl App {
         match self.tab {
             Tab::Scan => {
                 let identifier = self
-                    .found
-                    .get(index)
+                    .shown_found()
+                    .nth(index)
                     .and_then(|found| found.device.identifier.clone());
                 match self
                     .catalog
@@ -349,6 +374,61 @@ impl App {
             Tab::Icloud | Tab::Updates | Tab::Releases => {}
         }
         Next::Stay
+    }
+
+    fn filter(&self) -> Filter {
+        Filter {
+            only: FILTERS[self.filter].1.into_iter().collect(),
+        }
+    }
+
+    fn change_filter(&mut self, by: usize) {
+        self.filter = (self.filter + by) % FILTERS.len();
+        self.device = None;
+        self.show_found();
+        self.show_icloud();
+        self.filter_models();
+        self.show_releases();
+    }
+
+    fn shown_found(&self) -> impl Iterator<Item = &scan::Found> {
+        let filter = self.filter();
+        self.found.iter().filter(move |found| found.passes(&filter))
+    }
+
+    fn show_found(&mut self) {
+        let rows = self.shown_found().map(|found| found.row().into()).collect();
+        self.scan.set(rows);
+    }
+
+    fn shown_icloud(&self) -> impl Iterator<Item = &(u32, RemoteDevice)> {
+        let filter = self.filter();
+        self.icloud_devices
+            .iter()
+            .filter(move |(_, device)| filter.allows_identifier(device.identifier.as_deref()))
+    }
+
+    fn show_icloud(&mut self) {
+        let rows = self
+            .shown_icloud()
+            .map(|(profile, device)| {
+                let mut row = vec![profile.to_string()];
+                row.extend(icloud::row(device));
+                row
+            })
+            .collect();
+        self.icloud.set(rows);
+    }
+
+    fn show_releases(&mut self) {
+        let filter = self.filter();
+        let rows = self
+            .all_releases
+            .iter()
+            .filter(|(_, release)| filter.allows_systems(&release.systems))
+            .map(|(date, release)| vec![date.clone(), release.label(), release.count.to_string()])
+            .collect();
+        self.releases.set(rows);
     }
 
     fn turn(&mut self, by: usize) {
@@ -392,26 +472,16 @@ impl App {
     fn receive(&mut self, message: Message) {
         match message {
             Message::Scan(found, log) => {
-                self.scan
-                    .set(found.iter().map(|found| found.row().into()).collect());
                 self.found = found;
+                self.show_found();
                 for line in log {
                     self.log(line);
                 }
             }
             Message::Icloud(Ok(devices)) => {
                 self.icloud.note = "no devices".into();
-                self.icloud.set(
-                    devices
-                        .iter()
-                        .map(|(profile, device)| {
-                            let mut row = vec![profile.to_string()];
-                            row.extend(icloud::row(device));
-                            row
-                        })
-                        .collect(),
-                );
                 self.icloud_devices = devices;
+                self.show_icloud();
             }
             Message::Icloud(Err(err)) => {
                 self.icloud.note = format!("{err}\n\npress [a] to add an Apple Account");
@@ -436,7 +506,11 @@ impl App {
                 }
             }
             Message::Firmwares(..) => {}
-            Message::Releases(Ok(rows)) => self.releases.set(rows),
+            Message::Releases(Ok(releases)) => {
+                self.releases.note = "ipsw.me lists no such releases".into();
+                self.all_releases = releases;
+                self.show_releases();
+            }
             Message::Releases(Err(err)) => self.releases.note = err,
             Message::Itunes(Ok(rows)) => self.set_install(rows),
             Message::Itunes(Err(err)) => self.log(format!("error: {err}")),
@@ -445,11 +519,15 @@ impl App {
     }
 
     fn filter_models(&mut self) {
+        let filter = self.filter();
         let rows = self
             .catalog
             .iter()
             .rev()
-            .filter(|device| super::matches_search(device, &self.search))
+            .filter(|device| {
+                filter.allows_identifier(Some(&device.identifier))
+                    && super::matches_search(device, &self.search)
+            })
             .map(|device| vec![device.name.clone(), device.identifier.clone()])
             .collect();
         self.models.set(rows);
@@ -495,7 +573,7 @@ impl App {
         let sender = self.sender.clone();
         thread::spawn(move || {
             let client = Client::new();
-            let mut watcher = scan::Watcher::new(&client);
+            let mut watcher = scan::Watcher::new(&client, Filter::default());
             loop {
                 let (found, log) = watcher.poll();
                 if sender.send(Message::Scan(found, log)).is_err() {
@@ -577,13 +655,9 @@ impl App {
                         days.into_iter()
                             .flat_map(|day| {
                                 let date = day.date;
-                                day.releases.into_iter().map(move |release| {
-                                    vec![
-                                        date.clone(),
-                                        release.name.replacen(" 9.9.", " ", 1),
-                                        release.count.to_string(),
-                                    ]
-                                })
+                                day.releases
+                                    .into_iter()
+                                    .map(move |release| (date.clone(), release))
                             })
                             .collect()
                     })
@@ -665,6 +739,12 @@ impl App {
             format!(" {blink} LIVE {} device(s)", self.found.len()),
             Style::new().fg(AMBER),
         ));
+        if self.filter > 0 {
+            spans.push(Span::styled(
+                format!("  only {}", FILTERS[self.filter].0),
+                Style::new().fg(GREEN).add_modifier(Modifier::BOLD),
+            ));
+        }
         frame.render_widget(Line::from(spans), area);
     }
 
@@ -755,7 +835,7 @@ impl App {
             Tab::Releases => "[r] reload",
             Tab::Install => "[enter] install",
         };
-        let text = format!(" {keys}  [1-5] switch  [up/down] move  [q] quit");
+        let text = format!(" {keys}  [f] filter  [1-5] switch  [up/down] move  [q] quit");
         frame.render_widget(Line::styled(text, Style::new().fg(DIM)), area);
     }
 }
@@ -872,6 +952,16 @@ mod tests {
         assert_eq!(app.models.rows, [["Model iPad13,1", "iPad13,1"]]);
         press(&mut app, KeyCode::Char('q'));
         assert!(app.models.rows.is_empty());
+    }
+
+    #[test]
+    fn filter_applies_to_the_models() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.models.rows, [["Model iPhone14,2", "iPhone14,2"]]);
+        assert!(screen(&mut app, 100, 30).contains("only iPhone"));
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(app.models.rows.len(), 2);
     }
 
     #[test]

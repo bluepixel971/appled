@@ -3,6 +3,7 @@
 mod client;
 mod error;
 mod models;
+mod systems;
 
 pub use client::{Client, is_model_number};
 pub use error::{Error, Result};

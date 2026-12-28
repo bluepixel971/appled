@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, de::DeserializeOwned};
 use ureq::Agent;
 
-use super::{Device, DeviceFirmwares, Error, FirmwareKind, ITunes, ReleaseDay, Result};
+use super::{Device, DeviceFirmwares, Error, FirmwareKind, ITunes, ReleaseDay, Result, systems};
 
 const BASE_URL: &str = "https://api.ipsw.me/v4";
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -61,7 +61,9 @@ impl Client {
 
     /// Releases for all platforms, grouped by day.
     pub fn releases(&self) -> Result<Vec<ReleaseDay>> {
-        self.get("/releases")
+        let mut days: Vec<ReleaseDay> = self.get("/releases")?;
+        systems::fill_in(&mut days);
+        Ok(days)
     }
 
     /// iTunes versions for Windows, newest first. The list ends with 12.9 of 2018.

@@ -4,7 +4,7 @@ use appled::icloud::{Error, FindMy, Profile, Profiles, RemoteDevice, Session, St
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::{Result, auth, print_json, print_table, printable};
+use super::{Result, auth, filter::Filter, print_json, print_table, printable};
 use crate::platform;
 
 #[derive(Subcommand)]
@@ -22,6 +22,8 @@ pub enum Command {
         /// Ask the devices where they are now (takes a few seconds)
         #[arg(long)]
         locate: bool,
+        #[command(flatten)]
+        filter: Filter,
     },
     /// Play a sound on a device
     Sound {
@@ -56,12 +58,17 @@ pub fn run(command: Command, selected: &[String], json: bool) -> Result<()> {
     let profiles = profiles()?;
     match command {
         Command::Auth { command } => auth::run(command, &profiles, selected, json),
-        Command::Devices { family, locate } => {
+        Command::Devices {
+            family,
+            locate,
+            filter,
+        } => {
             let mut accounts = Vec::new();
             for profile in choose(&profiles, selected)? {
-                let devices = open(&profiles, &profile)?
+                let mut devices = open(&profiles, &profile)?
                     .devices(family, locate)
                     .map_err(|err| format!("{}: {err}", auth::describe(&profile)))?;
+                devices.retain(|device| filter.allows_identifier(device.identifier.as_deref()));
                 accounts.push((profile, devices));
             }
             list(&accounts, json)
@@ -132,7 +139,7 @@ fn list(accounts: &[(Profile, Vec<RemoteDevice>)], json: bool) -> Result<()> {
             println!("{gap}{}", auth::describe(profile));
         }
         if devices.is_empty() {
-            println!("Find My knows no devices for this account.");
+            println!("Find My has no such devices for this account.");
         } else {
             print_devices(devices)?;
         }
