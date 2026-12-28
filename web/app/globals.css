@@ -487,7 +487,103 @@ h3 {
   color: var(--muted);
 }
 
+/* Jailbreak */
+.docs main > .lead {
+  max-width: 60ch;
+  margin-top: 1.25rem;
+  font-size: 1.15rem;
+}
+
+.checker {
+  margin-top: 1.5rem;
+  padding: 1.5rem;
+  background: var(--panel);
+  border-radius: 12px;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.fields label {
+  font-weight: 550;
+}
+
+.fields select,
+.fields input {
+  display: block;
+  width: 100%;
+  height: 2.9rem;
+  margin-top: 0.4rem;
+  padding-inline: 0.8rem;
+  font: inherit;
+  font-weight: 400;
+  color: var(--ink);
+  background: var(--back);
+  border: 1px solid var(--muted);
+  border-radius: 8px;
+}
+
+.answer {
+  margin-top: 1.1rem;
+  font-size: 1.15rem;
+}
+
+.scroll {
+  margin-top: 1.75rem;
+  overflow-x: auto;
+}
+
+.matrix {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.matrix th,
+.matrix td {
+  min-width: 8.5rem;
+  padding: 0.7rem 1.25rem 0.7rem 0;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+
+.matrix tbody th {
+  font-weight: 550;
+}
+
+.matrix thead th {
+  border-top: 0;
+  color: var(--muted);
+}
+
+.docs .points {
+  max-width: 68ch;
+  margin-top: 0.9rem;
+  color: var(--muted);
+}
+
+.points li + li {
+  margin-top: 0.8rem;
+}
+
+.points b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
 @media (max-width: 52rem) {
+  .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bar nav {
+    gap: 1.2rem;
+  }
+
   .hero,
   .feature,
   .docs {

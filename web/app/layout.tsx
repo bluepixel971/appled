@@ -32,6 +32,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           </Link>
           <nav aria-label="Main">
             <Link href="/docs">Docs</Link>
+            <Link href="/jailbreak">Jailbreak</Link>
             <a href={`${REPO}/releases`}>Releases</a>
             <a href={REPO}>GitHub</a>
           </nav>
